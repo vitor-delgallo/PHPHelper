@@ -7,7 +7,7 @@ use InvalidArgumentException;
 /**
  * Counts hits per bucket in fixed windows and tells when a bucket goes over its limit: how often a
  * form, a login or an endpoint may be used, with nothing but a directory — no database, no cache
- * server.
+ * server — or, when several servers must share the counts, in Redis (see the end).
  *
  * ```php
  * $limiter = new RateLimiter(__DIR__ . '/storage/ratelimit', getenv('APP_KEY'));
@@ -34,13 +34,23 @@ use InvalidArgumentException;
  *
  * For limits on a client address, count IPv6 by its /64 (ipBucket()), and consider a wider tier
  * per network (ipNetwork()), asked with isOver() before the narrow ones are counted.
+ *
+ * SEVERAL SERVERS. A directory counts for one server only (or for servers sharing a file system
+ * with working locks). To share the counters, keep them in Redis — same windows, same hit() and
+ * isOver(), same keyed names:
+ *
+ * ```php
+ * $limiter = RateLimiter::withStore(RedisRateLimitStore::fromPhpRedis($redis), getenv('APP_KEY'));
+ * ```
  */
 final class RateLimiter {
     private const SWEEP_MARKER = 'sweep.marker';
     private const KEY_LABEL = 'vd-phphelper/rate-limiter';
 
-    private string $directory;
+    private string $directory = '';
     private string $hashKey;
+    /** Where the counters live when they are not files; see withStore(). */
+    private ?RateLimitStore $store = null;
 
     /**
      * @param string $directory Where the counters live; created (0775) on the first hit when
@@ -72,13 +82,59 @@ final class RateLimiter {
         $trimmed = rtrim($directory, '/\\');
         $this->directory = $trimmed !== '' ? $trimmed : $directory;
 
-        $secret = $key instanceof Keyring ? $key->currentKey() : (string) $key;
-        $this->hashKey = $secret !== '' ? hash_hkdf('sha256', $secret, 32, self::KEY_LABEL) : '';
+        $this->hashKey = self::deriveHashKey($key);
     }
 
-    /** Shows the directory only: the subkey stays out of var_dump() and print_r(). */
+    /**
+     * A limiter whose counters live in $store instead of files — RedisRateLimitStore, to share
+     * them between servers. Everything else is as with a directory: the same fixed windows, hit()
+     * and isOver() answer the same, and the bucket names are hashed exactly as the file names are
+     * (an HMAC under a subkey of $key), so the store only ever sees 64 hex characters. It fails
+     * open as the store does (see RateLimitStore). There is no sweep: counters expire in the store.
+     *
+     * @param RateLimitStore $store Where the counters live.
+     * @param string|Keyring|null $key As for the constructor: a secret of the site (a Keyring gives
+     *                          its current key); NULL or '' for unkeyed names, which anyone who can
+     *                          read the store can reverse for IPv4 buckets.
+     * @param int $maxWindowSeconds The longest window hit() and isOver() accept (the constructor's
+     *                          $maxAgeSeconds): a guard against a window — and a counter lifetime —
+     *                          far longer than intended.
+     * @throws InvalidArgumentException On a $maxWindowSeconds below 1.
+     */
+    public static function withStore(
+        RateLimitStore $store,
+        #[\SensitiveParameter] string|Keyring|null $key = null,
+        int $maxWindowSeconds = 86400
+    ): self {
+        if ($maxWindowSeconds < 1) {
+            throw new InvalidArgumentException('$maxWindowSeconds must be at least 1.');
+        }
+
+        // Not through the constructor: it is about a directory, which a store-backed limiter has
+        // none of. The readonly properties are initialized here, in the class's own scope.
+        $limiter = (new \ReflectionClass(self::class))->newInstanceWithoutConstructor();
+        $limiter->store = $store;
+        $limiter->maxAgeSeconds = $maxWindowSeconds;
+        $limiter->sweepEverySeconds = $maxWindowSeconds;
+        $limiter->hashKey = self::deriveHashKey($key);
+
+        return $limiter;
+    }
+
+    /** Shows the directory (or the store's class) only: the subkey stays out of var_dump() and print_r(). */
     public function __debugInfo(): array {
+        if ($this->store !== null) {
+            return ['store' => $this->store::class, 'keyed' => $this->hashKey !== ''];
+        }
+
         return ['directory' => $this->directory, 'keyed' => $this->hashKey !== ''];
+    }
+
+    /** The subkey the bucket names are keyed with; '' without a secret. */
+    private static function deriveHashKey(#[\SensitiveParameter] string|Keyring|null $key): string {
+        $secret = $key instanceof Keyring ? $key->currentKey() : (string) $key;
+
+        return $secret !== '' ? hash_hkdf('sha256', $secret, 32, self::KEY_LABEL) : '';
     }
 
     /**
@@ -100,6 +156,12 @@ final class RateLimiter {
     public function hit(string $bucket, int $limit, int $windowSeconds, ?int $now = null): bool {
         $this->checkArguments($bucket, $limit, $windowSeconds);
         $now ??= time();
+        if ($this->store !== null) {
+            $count = $this->store->increment($this->bucketId($bucket), $windowSeconds, $now);
+
+            return $count !== null && $count > $limit;
+        }
+
         if (!is_dir($this->directory) && !@mkdir($this->directory, 0775, true) && !is_dir($this->directory)) {
             return false;
         }
@@ -152,6 +214,9 @@ final class RateLimiter {
         $this->checkArguments($bucket, $limit, $windowSeconds);
         if ($limit === 0) {
             return true;
+        }
+        if ($this->store !== null) {
+            return $this->store->count($this->bucketId($bucket), $windowSeconds, $now ?? time()) >= $limit;
         }
 
         $path = $this->path($bucket);
@@ -229,13 +294,18 @@ final class RateLimiter {
         if ($windowSeconds < 1 || $windowSeconds > $this->maxAgeSeconds) {
             // A window longer than the sweep age would have its counter deleted while it runs,
             // and the limit would quietly start over.
-            throw new InvalidArgumentException("\$windowSeconds must be between 1 and the limiter's \$maxAgeSeconds ({$this->maxAgeSeconds}).");
+            throw new InvalidArgumentException("\$windowSeconds must be between 1 and the limiter's " . ($this->store !== null ? '$maxWindowSeconds' : '$maxAgeSeconds') . " ({$this->maxAgeSeconds}).");
         }
     }
 
     /** The counter file of a bucket: an HMAC of it, so no bucket name is written to disk. */
     private function path(string $bucket): string {
-        return $this->directory . DIRECTORY_SEPARATOR . hash_hmac('sha256', 'rate-limit|' . $bucket, $this->hashKey) . '.json';
+        return $this->directory . DIRECTORY_SEPARATOR . $this->bucketId($bucket) . '.json';
+    }
+
+    /** A bucket as the store sees it: 64 hex characters of an HMAC under the subkey. */
+    private function bucketId(string $bucket): string {
+        return hash_hmac('sha256', 'rate-limit|' . $bucket, $this->hashKey);
     }
 
     /**

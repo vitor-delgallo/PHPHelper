@@ -31,6 +31,9 @@ final class S3StorageTest extends TestCase
     private const TEST_TOKEN = 'test-token-value';
     private const TEST_BUCKET = 'phphelper-unit-bucket';
 
+    /** A Cloudflare R2 S3 API endpoint (never contacted). */
+    private const R2_ENDPOINT = 'https://0123456789abcdef.r2.cloudflarestorage.com';
+
     /** @var string[] */
     private array $tempFiles = [];
 
@@ -40,17 +43,38 @@ final class S3StorageTest extends TestCase
     /** Params of each issued AWS command, keyed by command name. @var array<string, array<int, array>> */
     private array $awsParams = [];
 
+    /**
+     * The HTTP request of each issued AWS command, built and signed, keyed by command name.
+     *
+     * @var array<string, array<int, \Psr\Http\Message\RequestInterface>>
+     */
+    private array $awsRequests = [];
+
+    /**
+     * Environment variables a test changed through setEnv(), with their original value (false:
+     * unset), put back by tearDown().
+     *
+     * @var array<string, string|false>
+     */
+    private array $envBackup = [];
+
     protected function setUp(): void
     {
         // S3Storage is entirely static/process-global: isolate every test.
         S3Storage::reset();
         $this->awsCommands = [];
         $this->awsParams = [];
+        $this->awsRequests = [];
     }
 
     protected function tearDown(): void
     {
         S3Storage::reset();
+
+        foreach ($this->envBackup as $name => $value) {
+            putenv($value === false ? $name : "{$name}={$value}");
+        }
+        $this->envBackup = [];
 
         foreach ($this->tempFiles as $file) {
             if (is_file($file)) {
@@ -130,6 +154,10 @@ final class S3StorageTest extends TestCase
      *
      * $withDefaultBucket = false skips setBucket(), for the tests that exercise per-call
      * bucket resolution with no default registered.
+     *
+     * The client is addressed as getClient() would address it: the region, the endpoint from
+     * setEndpoint() (none: AWS) and the resolved addressing style. Call those setters BEFORE
+     * this method — each of them drops the cached client, which would discard the mock.
      */
     private function installMockS3(array $responses, bool $withDefaultBucket = true): void
     {
@@ -139,20 +167,26 @@ final class S3StorageTest extends TestCase
             $mock->append(function ($cmd, $req) use ($response) {
                 $this->awsCommands[] = $cmd->getName();
                 $this->awsParams[$cmd->getName()][] = $cmd->toArray();
+                $this->awsRequests[$cmd->getName()][] = $req;
 
                 return $response instanceof \Closure ? $response($cmd, $req) : $response;
             });
         }
 
-        $client = new S3Client([
-            'region' => 'us-east-1',
+        $config = [
+            'region' => S3Storage::getRegion(),
             'version' => 'latest',
             'credentials' => ['key' => self::TEST_ID, 'secret' => self::TEST_TOKEN],
             'handler' => $mock,
             // The SDK retries 5xx by default, which would silently drain the mock queue and
             // turn a simulated AWS failure into a confusing "Mock queue is empty" error.
             'retries' => 0,
-        ]);
+            'use_path_style_endpoint' => S3Storage::getUsePathStyleEndpoint(),
+        ];
+        if (S3Storage::getEndpoint() !== null) {
+            $config['endpoint'] = S3Storage::getEndpoint();
+        }
+        $client = new S3Client($config);
 
         if ($withDefaultBucket) {
             S3Storage::setBucket(self::TEST_BUCKET);
@@ -164,6 +198,60 @@ final class S3StorageTest extends TestCase
     private static function awsFailure(int $status, string $message = 'Simulated failure'): \Closure
     {
         return static fn ($cmd, $req) => new S3Exception($message, $cmd, ['response' => new Response($status)]);
+    }
+
+    /** Sets (or, with null, unsets) an environment variable for this test only; tearDown() restores it. */
+    private function setEnv(string $name, ?string $value): void
+    {
+        if (!array_key_exists($name, $this->envBackup)) {
+            $this->envBackup[$name] = getenv($name);
+        }
+        putenv($value === null ? $name : "{$name}={$value}");
+    }
+
+    /**
+     * Keeps the developer's own AWS configuration out of the SDK's endpoint resolution: no
+     * AWS_ENDPOINT_URL* variables, and a shared config file that does not exist (or $configIni,
+     * written to a temp file, when given).
+     */
+    private function isolateAwsConfiguration(?string $configIni = null): void
+    {
+        foreach (['AWS_ENDPOINT_URL', 'AWS_ENDPOINT_URL_S3', 'AWS_IGNORE_CONFIGURED_ENDPOINT_URLS', 'AWS_PROFILE'] as $name) {
+            $this->setEnv($name, null);
+        }
+        $config = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 's3storage_test_' . bin2hex(random_bytes(8)) . '.ini';
+        if ($configIni !== null) {
+            file_put_contents($config, $configIni);
+            $this->tempFiles[] = $config;
+        }
+        $this->setEnv('AWS_CONFIG_FILE', $config);
+    }
+
+    /**
+     * Swaps the HTTP handler of the client the CLASS ITSELF builds (getClient()) for the SDK's
+     * MockHandler, recording each command like installMockS3(). Unlike installMockS3(), the
+     * client is exactly the production one, so an endpoint the SDK configured by itself
+     * (AWS_ENDPOINT_URL_S3 …) is the one the requests go to. Call the setters first.
+     */
+    private function installMockOnTheClassClient(array $responses): S3Client
+    {
+        self::configure();
+        $client = (new \ReflectionMethod(S3Storage::class, 'getClient'))->invoke(null);
+        $this->assertInstanceOf(S3Client::class, $client, 'precondition: the class built its client');
+
+        $mock = new MockHandler();
+        foreach ($responses as $response) {
+            $mock->append(function ($cmd, $req) use ($response) {
+                $this->awsCommands[] = $cmd->getName();
+                $this->awsParams[$cmd->getName()][] = $cmd->toArray();
+                $this->awsRequests[$cmd->getName()][] = $req;
+
+                return $response instanceof \Closure ? $response($cmd, $req) : $response;
+            });
+        }
+        $client->getHandlerList()->setHandler($mock);
+
+        return $client;
     }
 
     // ---------------------------------------------------------------------
@@ -1730,5 +1818,1366 @@ final class S3StorageTest extends TestCase
             'a rejected endpoint must not clobber the working one'
         );
         $this->assertNotNull(self::peekClient(), 'nothing changed, so there is nothing to rebuild');
+    }
+
+    // =====================================================================
+    // Presigned URLs. Built locally: no AWS command may be issued, so every
+    // test below that presigns also asserts the mock saw nothing.
+    // =====================================================================
+
+    /** Installs a client addressed like Cloudflare R2: region "auto", custom endpoint, path-style. */
+    private function installR2Client(): void
+    {
+        $client = new S3Client([
+            'region' => 'auto',
+            'version' => 'latest',
+            'credentials' => ['key' => self::TEST_ID, 'secret' => self::TEST_TOKEN],
+            'endpoint' => 'https://0123456789abcdef.r2.cloudflarestorage.com',
+            'use_path_style_endpoint' => true,
+            'handler' => new MockHandler(),
+            'retries' => 0,
+        ]);
+        S3Storage::setBucket(self::TEST_BUCKET);
+        (new \ReflectionProperty(S3Storage::class, 'client'))->setValue(null, $client);
+    }
+
+    /** @return array<string, string> The decoded query parameters of $url. */
+    private static function queryOf(string $url): array
+    {
+        $query = [];
+        foreach (explode('&', (string) parse_url($url, PHP_URL_QUERY)) as $pair) {
+            [$name, $value] = array_pad(explode('=', $pair, 2), 2, '');
+            $query[rawurldecode($name)] = rawurldecode($value);
+        }
+
+        return $query;
+    }
+
+    /**
+     * Checks a SigV4 presigned (query-signed) URL independently of the SDK: rebuilds the canonical
+     * request from the URL and the headers a client would send, and recomputes the signature with
+     * the secret. TRUE only when they match — i.e. when S3 would accept exactly this request.
+     *
+     * @param array<string, string> $headers The headers the client sends besides Host.
+     */
+    private static function signatureMatches(string $method, string $url, array $headers, string $secret = self::TEST_TOKEN): bool
+    {
+        $parts = parse_url($url);
+        $query = self::queryOf($url);
+        $signature = $query['X-Amz-Signature'] ?? '';
+        unset($query['X-Amz-Signature']);
+
+        $encoded = [];
+        foreach ($query as $name => $value) {
+            $encoded[rawurlencode($name)] = rawurlencode($value);
+        }
+        uksort($encoded, 'strcmp');
+        $canonicalQuery = implode('&', array_map(static fn ($k, $v) => $k . '=' . $v, array_keys($encoded), $encoded));
+
+        $sent = ['host' => $parts['host'] . (isset($parts['port']) ? ':' . $parts['port'] : '')];
+        foreach ($headers as $name => $value) {
+            $sent[strtolower($name)] = trim(preg_replace('/\s+/', ' ', $value));
+        }
+        $canonicalHeaders = '';
+        foreach (explode(';', $query['X-Amz-SignedHeaders']) as $name) {
+            if (!isset($sent[$name])) {
+                return false; // a signed header the client would not send
+            }
+            $canonicalHeaders .= $name . ':' . $sent[$name] . "\n";
+        }
+
+        $creq = $method . "\n" . $parts['path'] . "\n" . $canonicalQuery . "\n" . $canonicalHeaders . "\n"
+            . $query['X-Amz-SignedHeaders'] . "\n" . ($query['X-Amz-Content-Sha256'] ?? 'UNSIGNED-PAYLOAD');
+
+        [, $date, $region, $service] = explode('/', $query['X-Amz-Credential']);
+        $scope = "{$date}/{$region}/{$service}/aws4_request";
+        $toSign = "AWS4-HMAC-SHA256\n{$query['X-Amz-Date']}\n{$scope}\n" . hash('sha256', $creq);
+
+        $key = hash_hmac('sha256', $date, 'AWS4' . $secret, true);
+        $key = hash_hmac('sha256', $region, $key, true);
+        $key = hash_hmac('sha256', $service, $key, true);
+        $key = hash_hmac('sha256', 'aws4_request', $key, true);
+
+        return hash_equals(hash_hmac('sha256', $toSign, $key), $signature);
+    }
+
+    public function testPresignedGetUrlIsAValidQuerySignatureForTheObject(): void
+    {
+        $this->installMockS3([]);
+
+        $url = S3Storage::presignedGetUrl('docs/report 2026.pdf', 600);
+
+        $this->assertIsString($url);
+        $this->assertSame('https', parse_url($url, PHP_URL_SCHEME));
+        $this->assertSame(self::TEST_BUCKET . '.s3.amazonaws.com', parse_url($url, PHP_URL_HOST));
+        $this->assertSame('/docs/report%202026.pdf', parse_url($url, PHP_URL_PATH));
+        $query = self::queryOf($url);
+        $this->assertSame('AWS4-HMAC-SHA256', $query['X-Amz-Algorithm']);
+        $this->assertSame('600', $query['X-Amz-Expires'], 'exactly the requested lifetime');
+        $this->assertSame('host', $query['X-Amz-SignedHeaders'], 'any client can use it');
+        $this->assertStringStartsWith(self::TEST_ID . '/', $query['X-Amz-Credential']);
+        $this->assertStringEndsWith('/us-east-1/s3/aws4_request', $query['X-Amz-Credential']);
+        $this->assertMatchesRegularExpression('/^\d{8}T\d{6}Z$/', $query['X-Amz-Date']);
+        $this->assertStringNotContainsString(self::TEST_TOKEN, $url, 'the secret never appears');
+        $this->assertTrue(self::signatureMatches('GET', $url, []));
+        $this->assertFalse(self::signatureMatches('PUT', $url, []), 'a GET URL does not authorize a PUT');
+        $this->assertFalse(self::signatureMatches('GET', str_replace('report%202026', 'other', $url), []), 'nor another key');
+        $this->assertSame([], $this->awsCommands, 'presigning sends nothing');
+    }
+
+    public function testPresignedGetUrlSignsTheResponseOverridesAndChangesWithEverySignedField(): void
+    {
+        $this->installMockS3([]);
+
+        $plain = S3Storage::presignedGetUrl('a/x.pdf', 600);
+        $download = S3Storage::presignedGetUrl('a/x.pdf', 600, ['ResponseContentDisposition' => 'attachment; filename="x.pdf"']);
+
+        $this->assertSame('attachment; filename="x.pdf"', self::queryOf($download)['response-content-disposition']);
+        $this->assertTrue(self::signatureMatches('GET', $download, []));
+        $this->assertNotSame(self::queryOf($plain)['X-Amz-Signature'], self::queryOf($download)['X-Amz-Signature']);
+        $this->assertNotSame(self::queryOf($plain)['X-Amz-Signature'], self::queryOf(S3Storage::presignedGetUrl('a/x.pdf', 601))['X-Amz-Signature']);
+        $this->assertNotSame(self::queryOf($plain)['X-Amz-Signature'], self::queryOf(S3Storage::presignedGetUrl('a/y.pdf', 600))['X-Amz-Signature']);
+    }
+
+    public function testPresignExpiryIsBoundedByTheSigV4Maximum(): void
+    {
+        $this->installMockS3([]);
+
+        $this->assertSame('1', self::queryOf(S3Storage::presignedGetUrl('a/x.pdf', 1))['X-Amz-Expires']);
+        $this->assertSame('604800', self::queryOf(S3Storage::presignedGetUrl('a/x.pdf', 604800))['X-Amz-Expires']);
+
+        foreach ([0, -1, 604801, PHP_INT_MAX] as $seconds) {
+            $this->assertFalse(S3Storage::presignedGetUrl('a/x.pdf', $seconds), (string) $seconds);
+            $this->assertStringContainsString('604800', (string) S3Storage::getLastError());
+            $this->assertFalse(S3Storage::presignedPutRequest('a/x.pdf', $seconds), (string) $seconds);
+            $this->assertFalse(S3Storage::presignedUploadPartUrl('a/x.pdf', 'upload-1', 1, $seconds), (string) $seconds);
+        }
+        $this->assertSame([], $this->awsCommands);
+    }
+
+    /** A presigned GET of "" would address the bucket itself: a presigned ListObjects. */
+    public function testPresignedGetUrlRefusesAnEmptyKeyAndReservedOptions(): void
+    {
+        $this->installMockS3([]);
+
+        $this->assertFalse(S3Storage::presignedGetUrl(''));
+        $this->assertStringContainsString('cannot be empty', (string) S3Storage::getLastError());
+        $this->assertFalse(S3Storage::presignedGetUrl('a/x.pdf', 60, ['Bucket' => 'other-bucket']));
+        $this->assertFalse(S3Storage::presignedGetUrl('a/x.pdf', 60, ['key' => 'b/y.pdf']));
+        $this->assertFalse(S3Storage::presignedGetUrl('a/x.pdf', 60, [], 'Not_A_Bucket!'));
+    }
+
+    /**
+     * The point of binding Content-Type: the URL accepts the upload only with that exact type, so a
+     * client cannot store text/html in a slot meant for an image.
+     */
+    public function testPresignedPutBindsTheContentTypeAndMetadataIntoTheSignature(): void
+    {
+        $this->installMockS3([]);
+
+        $put = S3Storage::presignedPutRequest('avatars/42.png', 300, 'image/png', ['Owner' => '42']);
+
+        $this->assertIsArray($put);
+        $this->assertSame('PUT', $put['method']);
+        $this->assertSame(['Content-Type' => 'image/png', 'x-amz-meta-owner' => '42'], $put['headers']);
+        $query = self::queryOf($put['url']);
+        $this->assertSame('content-type;host;x-amz-meta-owner', $query['X-Amz-SignedHeaders']);
+        $this->assertSame('42', $query['x-amz-meta-owner'], 'metadata keys are lowercased, as S3 stores them');
+        $this->assertSame('300', $query['X-Amz-Expires']);
+        $this->assertSame('/avatars/42.png', parse_url($put['url'], PHP_URL_PATH));
+
+        $this->assertTrue(self::signatureMatches('PUT', $put['url'], $put['headers']), 'the request as returned is accepted');
+        $this->assertFalse(self::signatureMatches('PUT', $put['url'], ['Content-Type' => 'text/html'] + $put['headers']), 'another type is refused');
+        $this->assertFalse(self::signatureMatches('PUT', $put['url'], ['x-amz-meta-owner' => '43'] + $put['headers']), 'other metadata is refused');
+        $this->assertFalse(self::signatureMatches('PUT', $put['url'], ['x-amz-meta-owner' => '42']), 'leaving the type out is refused');
+        $this->assertSame([], $this->awsCommands);
+    }
+
+    public function testPresignedPutUrlChangesWhenASignedFieldChanges(): void
+    {
+        $this->installMockS3([]);
+        $signature = static fn (array|false $put): string => self::queryOf($put['url'])['X-Amz-Signature'];
+
+        $base = S3Storage::presignedPutRequest('a/x.png', 300, 'image/png', ['owner' => '42']);
+
+        $this->assertNotSame($signature($base), $signature(S3Storage::presignedPutRequest('a/x.png', 300, 'image/jpeg', ['owner' => '42'])));
+        $this->assertNotSame($signature($base), $signature(S3Storage::presignedPutRequest('a/x.png', 300, 'image/png', ['owner' => '43'])));
+        $this->assertNotSame($signature($base), $signature(S3Storage::presignedPutRequest('a/x.png', 300, 'image/png', ['owner' => '42', 'v' => '1'])));
+        $this->assertNotSame($signature($base), $signature(S3Storage::presignedPutRequest('a/x.png', 300, null, ['owner' => '42'])));
+    }
+
+    /** Without $contentType the client chooses it: only host is signed and nothing must be sent. */
+    public function testPresignedPutWithoutAContentTypeSignsOnlyTheHost(): void
+    {
+        $this->installMockS3([]);
+
+        $put = S3Storage::presignedPutRequest('a/x.bin', 60);
+
+        $this->assertSame([], $put['headers']);
+        $this->assertSame('host', self::queryOf($put['url'])['X-Amz-SignedHeaders']);
+        $this->assertTrue(self::signatureMatches('PUT', $put['url'], []));
+        $this->assertTrue(self::signatureMatches('PUT', $put['url'], ['Content-Type' => 'text/html']), 'which is why binding it matters');
+    }
+
+    public function testPresignedUrlsWorkAgainstAnR2StyleEndpoint(): void
+    {
+        $this->installR2Client();
+
+        $get = S3Storage::presignedGetUrl('a/x.pdf', 60);
+        $put = S3Storage::presignedPutRequest('a/x.png', 60, 'image/png');
+
+        foreach ([$get, $put['url']] as $url) {
+            $this->assertSame('0123456789abcdef.r2.cloudflarestorage.com', parse_url($url, PHP_URL_HOST));
+            $this->assertStringStartsWith('/' . self::TEST_BUCKET . '/a/x.', (string) parse_url($url, PHP_URL_PATH), 'path-style');
+            $this->assertStringEndsWith('/auto/s3/aws4_request', self::queryOf($url)['X-Amz-Credential']);
+        }
+        $this->assertTrue(self::signatureMatches('GET', $get, []));
+        $this->assertTrue(self::signatureMatches('PUT', $put['url'], $put['headers']));
+        $this->assertSame('content-type;host', self::queryOf($put['url'])['X-Amz-SignedHeaders']);
+    }
+
+    /** @return array<string, array{0: string, 1: ?string, 2: array, 3: array}> key, content type, metadata, options */
+    public static function refusedPresignedPuts(): array
+    {
+        return [
+            'key without extension'   => ['a/x', 'image/png', [], []],
+            'empty content type'      => ['a/x.png', '', [], []],
+            'content type, no slash'  => ['a/x.png', 'image', [], []],
+            'content type with crlf'  => ['a/x.png', "image/png\r\nX-Amz-Acl: public-read", [], []],
+            'content type with space' => ['a/x.png', 'image /png', [], []],
+            'reserved ContentType'    => ['a/x.png', null, [], ['ContentType' => 'text/html']],
+            'reserved Metadata'       => ['a/x.png', null, [], ['Metadata' => ['a' => 'b']]],
+            'reserved Body'           => ['a/x.png', null, [], ['Body' => 'x']],
+            'reserved Key'            => ['a/x.png', null, [], ['Key' => 'b/y.png']],
+            'metadata non-ascii'      => ['a/x.png', null, ['name' => 'relatório'], []],
+            'metadata crlf'           => ['a/x.png', null, ['name' => "x\r\nX-Amz-Acl: public-read"], []],
+            'metadata bad key'        => ['a/x.png', null, ['a b' => 'x'], []],
+            'metadata list'           => ['a/x.png', null, ['x', 'y'], []],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('refusedPresignedPuts')]
+    public function testPresignedPutRefusesInvalidInputLocally(string $key, ?string $contentType, array $metadata, array $options): void
+    {
+        $this->installMockS3([]);
+
+        $this->assertFalse(S3Storage::presignedPutRequest($key, 60, $contentType, $metadata, $options));
+        $this->assertNotNull(S3Storage::getLastError());
+        $this->assertStringNotContainsString("\r", (string) S3Storage::getLastError(), 'no raw control character reaches the log');
+    }
+
+    public function testPresignedPutAcceptsAMediaTypeWithParameters(): void
+    {
+        $this->installMockS3([]);
+
+        $put = S3Storage::presignedPutRequest('a/x.txt', 60, 'text/plain; charset=utf-8');
+
+        $this->assertSame('text/plain; charset=utf-8', $put['headers']['Content-Type']);
+        $this->assertTrue(self::signatureMatches('PUT', $put['url'], $put['headers']));
+    }
+
+    public function testPresignedUploadPartUrlCarriesTheUploadAndPartNumber(): void
+    {
+        $this->installMockS3([]);
+
+        $url = S3Storage::presignedUploadPartUrl('videos/v.mp4', 'upl+1/2=', 7, 900);
+
+        $query = self::queryOf($url);
+        $this->assertSame('upl+1/2=', $query['uploadId']);
+        $this->assertSame('7', $query['partNumber']);
+        $this->assertSame('host', $query['X-Amz-SignedHeaders']);
+        $this->assertSame('900', $query['X-Amz-Expires']);
+        $this->assertTrue(self::signatureMatches('PUT', $url, []));
+        $this->assertFalse(self::signatureMatches('PUT', str_replace('partNumber=7', 'partNumber=8', $url), []), 'the part number is signed');
+        $this->assertSame([], $this->awsCommands);
+    }
+
+    public function testPresignedUploadPartUrlBoundsThePartNumberAndTheUploadId(): void
+    {
+        $this->installMockS3([]);
+
+        $this->assertIsString(S3Storage::presignedUploadPartUrl('a/v.mp4', 'u', 1));
+        $this->assertIsString(S3Storage::presignedUploadPartUrl('a/v.mp4', 'u', 10000));
+        foreach ([0, -1, 10001] as $part) {
+            $this->assertFalse(S3Storage::presignedUploadPartUrl('a/v.mp4', 'u', $part), (string) $part);
+        }
+        $this->assertFalse(S3Storage::presignedUploadPartUrl('a/v.mp4', '', 1));
+        $this->assertFalse(S3Storage::presignedUploadPartUrl('a/v.mp4', "u\nx", 1));
+        $this->assertFalse(S3Storage::presignedUploadPartUrl('', 'u', 1));
+    }
+
+    // ---------------------------------------------------------------------
+    // No-op and missing configuration
+    // ---------------------------------------------------------------------
+
+    public function testTheNewMethodsReturnBenignValuesInNoOperationMode(): void
+    {
+        S3Storage::setNoOperation(true);
+
+        $this->assertSame('', S3Storage::presignedGetUrl('a/x.pdf'));
+        $this->assertSame([], S3Storage::presignedPutRequest('a/x.pdf'));
+        $this->assertSame('', S3Storage::createMultipartUpload('a/x.pdf'));
+        $this->assertSame('', S3Storage::presignedUploadPartUrl('a/x.pdf', 'u', 1));
+        $this->assertSame([], S3Storage::listUploadedParts('a/x.pdf', 'u'));
+        $this->assertTrue(S3Storage::completeMultipartUpload('a/x.pdf', 'u', [['PartNumber' => 1, 'ETag' => 'e']]));
+        $this->assertTrue(S3Storage::abortMultipartUpload('a/x.pdf', 'u'));
+        $this->assertSame([], S3Storage::getMetadata('a/x.pdf'));
+        $this->assertTrue(S3Storage::setMetadata('a/x.pdf', ['a' => 'b']));
+        $this->assertNull(S3Storage::getLastError());
+    }
+
+    public function testTheNewMethodsHardFailWithoutCredentials(): void
+    {
+        $this->assertFalse(S3Storage::presignedGetUrl('a/x.pdf'));
+        $this->assertStringContainsString('not configured', (string) S3Storage::getLastError());
+        $this->assertFalse(S3Storage::presignedPutRequest('a/x.pdf'));
+        $this->assertFalse(S3Storage::createMultipartUpload('a/x.pdf'));
+        $this->assertFalse(S3Storage::presignedUploadPartUrl('a/x.pdf', 'u', 1));
+        $this->assertFalse(S3Storage::listUploadedParts('a/x.pdf', 'u'));
+        $this->assertFalse(S3Storage::completeMultipartUpload('a/x.pdf', 'u', [['PartNumber' => 1, 'ETag' => 'e']]));
+        $this->assertFalse(S3Storage::abortMultipartUpload('a/x.pdf', 'u'));
+        $this->assertFalse(S3Storage::getMetadata('a/x.pdf'));
+        $this->assertFalse(S3Storage::setMetadata('a/x.pdf', ['a' => 'b']));
+    }
+
+    // ---------------------------------------------------------------------
+    // Multipart uploads (MockHandler)
+    // ---------------------------------------------------------------------
+
+    public function testCreateMultipartUploadReturnsTheUploadIdAndSendsTheServersOptions(): void
+    {
+        $this->installMockS3([new Result(['UploadId' => 'UPLOAD-1'])]);
+
+        $this->assertSame('UPLOAD-1', S3Storage::createMultipartUpload('videos/v.mp4', ['ContentType' => 'video/mp4', 'Metadata' => ['owner' => '42']]));
+
+        $params = $this->awsParams['CreateMultipartUpload'][0];
+        $this->assertSame([self::TEST_BUCKET, 'videos/v.mp4', 'video/mp4', ['owner' => '42']], [$params['Bucket'], $params['Key'], $params['ContentType'], $params['Metadata']]);
+        $this->assertArrayNotHasKey('ChecksumAlgorithm', $params, 'presigned parts carry no checksum, so none is required');
+    }
+
+    public function testCreateMultipartUploadRefusesBadInputLocallyAndReportsFailures(): void
+    {
+        $this->installMockS3([new Result([]), self::awsFailure(403, 'Access Denied')]);
+
+        $this->assertFalse(S3Storage::createMultipartUpload('videos/v'), 'no extension');
+        $this->assertFalse(S3Storage::createMultipartUpload('videos/v.mp4', ['Bucket' => 'other']));
+        $this->assertSame([], $this->awsCommands, 'refused before any request');
+
+        $this->assertFalse(S3Storage::createMultipartUpload('videos/v.mp4'), 'a response without UploadId');
+        $this->assertStringContainsString('no UploadId', (string) S3Storage::getLastError());
+        $this->assertFalse(S3Storage::createMultipartUpload('videos/v.mp4'));
+        $this->assertStringContainsString('Error starting the upload', (string) S3Storage::getLastError());
+    }
+
+    public function testListUploadedPartsFollowsEveryPageAndSortsByPartNumber(): void
+    {
+        $this->installMockS3([
+            new Result([
+                'Parts' => [
+                    ['PartNumber' => 2, 'ETag' => '"e2"', 'Size' => 5242880, 'LastModified' => new \Aws\Api\DateTimeResult('2026-11-05T10:00:00Z')],
+                    ['PartNumber' => 1, 'ETag' => '"e1"', 'Size' => 5242880],
+                ],
+                'IsTruncated' => true,
+                'NextPartNumberMarker' => 2,
+            ]),
+            new Result(['Parts' => [['PartNumber' => 3, 'ETag' => '"e3"', 'Size' => 10]], 'IsTruncated' => false]),
+        ]);
+
+        $parts = S3Storage::listUploadedParts('videos/v.mp4', 'UPLOAD-1');
+
+        $this->assertSame([
+            ['PartNumber' => 1, 'ETag' => '"e1"', 'Size' => 5242880, 'LastModified' => ''],
+            ['PartNumber' => 2, 'ETag' => '"e2"', 'Size' => 5242880, 'LastModified' => '2026-11-05 10:00:00'],
+            ['PartNumber' => 3, 'ETag' => '"e3"', 'Size' => 10, 'LastModified' => ''],
+        ], $parts);
+        $this->assertArrayNotHasKey('PartNumberMarker', $this->awsParams['ListParts'][0]);
+        $this->assertSame(2, $this->awsParams['ListParts'][1]['PartNumberMarker']);
+        $this->assertSame('UPLOAD-1', $this->awsParams['ListParts'][1]['UploadId']);
+    }
+
+    public function testListUploadedPartsNeverReturnsAPartialListAsComplete(): void
+    {
+        $this->installMockS3([
+            new Result(['Parts' => [['PartNumber' => 1, 'ETag' => 'e']], 'IsTruncated' => true]),
+            new Result(['Parts' => [['PartNumber' => 1, 'ETag' => 'e']], 'IsTruncated' => true, 'NextPartNumberMarker' => 5]),
+            new Result(['Parts' => [['PartNumber' => 6, 'ETag' => 'e']], 'IsTruncated' => true, 'NextPartNumberMarker' => 5]),
+            self::awsFailure(404, 'NoSuchUpload'),
+        ]);
+
+        $this->assertFalse(S3Storage::listUploadedParts('a/v.mp4', 'u'), 'truncated without a marker');
+        $this->assertFalse(S3Storage::listUploadedParts('a/v.mp4', 'u'), 'a marker that does not advance would loop for ever');
+        $this->assertStringContainsString('cannot be continued', (string) S3Storage::getLastError());
+        $this->assertFalse(S3Storage::listUploadedParts('a/v.mp4', 'u'), 'an unknown upload');
+    }
+
+    public function testCompleteMultipartUploadSendsTheValidatedPartsInOrder(): void
+    {
+        $this->installMockS3([new Result([]), new Result([])]);
+
+        $this->assertTrue(S3Storage::completeMultipartUpload('videos/v.mp4', 'UPLOAD-1', [
+            ['PartNumber' => 3, 'ETag' => '"e3"'],
+            ['PartNumber' => '1', 'ETag' => 'e1', 'Size' => 5242880],
+            ['PartNumber' => 2, 'ETag' => '"e2"', 'unknown' => 'ignored'],
+        ]));
+        $this->assertSame(
+            [['PartNumber' => 1, 'ETag' => 'e1'], ['PartNumber' => 2, 'ETag' => '"e2"'], ['PartNumber' => 3, 'ETag' => '"e3"']],
+            $this->awsParams['CompleteMultipartUpload'][0]['MultipartUpload']['Parts']
+        );
+
+        // What listUploadedParts() returns can be passed as it is.
+        $this->assertTrue(S3Storage::completeMultipartUpload('videos/v.mp4', 'UPLOAD-1', [
+            ['PartNumber' => 1, 'ETag' => '"e1"', 'Size' => 10, 'LastModified' => '2026-11-05 10:00:00'],
+        ]));
+    }
+
+    /** @return array<string, array{0: array}> */
+    public static function malformedPartLists(): array
+    {
+        return [
+            'empty'                => [[]],
+            'not an array entry'   => [['"e1"']],
+            'missing part number'  => [[['ETag' => 'e']]],
+            'part number 0'        => [[['PartNumber' => 0, 'ETag' => 'e']]],
+            'part number 10001'    => [[['PartNumber' => 10001, 'ETag' => 'e']]],
+            'negative string'      => [[['PartNumber' => '-1', 'ETag' => 'e']]],
+            'float part number'    => [[['PartNumber' => 1.0, 'ETag' => 'e']]],
+            'hex string'           => [[['PartNumber' => '0x1', 'ETag' => 'e']]],
+            'missing etag'         => [[['PartNumber' => 1]]],
+            'empty etag'           => [[['PartNumber' => 1, 'ETag' => '']]],
+            'etag with crlf'       => [[['PartNumber' => 1, 'ETag' => "e\r\n<Part>"]]],
+            'etag not a string'    => [[['PartNumber' => 1, 'ETag' => ['e']]]],
+            'duplicate part'       => [[['PartNumber' => 1, 'ETag' => 'a'], ['PartNumber' => '1', 'ETag' => 'b']]],
+            'too many parts'       => [array_fill(0, 10001, ['PartNumber' => 1, 'ETag' => 'e'])],
+        ];
+    }
+
+    /** The list comes from the client: a malformed one is refused, never thrown, never sent. */
+    #[\PHPUnit\Framework\Attributes\DataProvider('malformedPartLists')]
+    public function testCompleteMultipartUploadRefusesAMalformedPartListLocally(array $parts): void
+    {
+        $this->installMockS3([new Result([])]);
+
+        $this->assertFalse(S3Storage::completeMultipartUpload('a/v.mp4', 'u', $parts));
+        $this->assertStringContainsString('Nothing was sent', (string) S3Storage::getLastError());
+        $this->assertSame([], $this->awsCommands);
+    }
+
+    public function testCompleteMultipartUploadReportsAnAwsRefusal(): void
+    {
+        $this->installMockS3([self::awsFailure(400, 'InvalidPart')]);
+
+        $this->assertFalse(S3Storage::completeMultipartUpload('a/v.mp4', 'u', [['PartNumber' => 1, 'ETag' => 'e']]));
+        $this->assertStringContainsString('Error completing', (string) S3Storage::getLastError());
+    }
+
+    public function testAbortMultipartUploadTreatsAnUnknownUploadAsNoLongerPending(): void
+    {
+        $this->installMockS3([
+            new Result([]),
+            static fn ($cmd, $req) => new S3Exception('gone', $cmd, ['code' => 'NoSuchUpload', 'response' => new Response(404)]),
+            self::awsFailure(500, 'Internal Error'),
+        ]);
+
+        $this->assertTrue(S3Storage::abortMultipartUpload('a/v.mp4', 'u'));
+        $this->assertSame(['Bucket' => self::TEST_BUCKET, 'Key' => 'a/v.mp4', 'UploadId' => 'u'], array_intersect_key($this->awsParams['AbortMultipartUpload'][0], ['Bucket' => 1, 'Key' => 1, 'UploadId' => 1]));
+        $this->assertTrue(S3Storage::abortMultipartUpload('a/v.mp4', 'u'));
+        $this->assertStringContainsString('No such upload', (string) S3Storage::getLastError());
+        $this->assertFalse(S3Storage::abortMultipartUpload('a/v.mp4', 'u'));
+    }
+
+    // ---------------------------------------------------------------------
+    // User metadata (MockHandler)
+    // ---------------------------------------------------------------------
+
+    public function testGetMetadataReturnsTheUserMetadataNullWhenMissingFalseOnError(): void
+    {
+        $this->installMockS3([
+            new Result(['Metadata' => ['owner' => '42', 'Source' => 'upload'], 'ContentType' => 'image/png']),
+            self::awsFailure(404, 'Not Found'),
+            self::awsFailure(403, 'Forbidden'),
+        ]);
+
+        $this->assertSame(['owner' => '42', 'source' => 'upload'], S3Storage::getMetadata('a/x.png'));
+        $this->assertNull(S3Storage::getMetadata('a/missing.png'));
+        $this->assertFalse(S3Storage::getMetadata('a/denied.png'));
+        $this->assertFalse(S3Storage::getMetadata(''));
+    }
+
+    public function testSetMetadataIsAConditionalCopyToSelfThatKeepsTheSystemHeaders(): void
+    {
+        $this->installMockS3([
+            new Result([
+                'ETag' => '"etag-1"',
+                'ContentType' => 'image/png',
+                'CacheControl' => 'max-age=3600',
+                'ContentDisposition' => 'inline',
+                'ContentLanguage' => 'pt-BR',
+                'StorageClass' => 'STANDARD_IA',
+                'ServerSideEncryption' => 'AES256',
+                'Metadata' => ['old' => 'gone'],
+            ]),
+            new Result([]),
+        ]);
+
+        $this->assertTrue(S3Storage::setMetadata('a/b c.png', ['Owner' => '42', 'version' => 3]));
+
+        $this->assertSame(['HeadObject', 'CopyObject'], $this->awsCommands);
+        $copy = $this->awsParams['CopyObject'][0];
+        $this->assertSame(self::TEST_BUCKET, $copy['Bucket']);
+        $this->assertSame('a/b c.png', $copy['Key']);
+        $this->assertSame(self::TEST_BUCKET . '/a/b%20c.png', $copy['CopySource']);
+        $this->assertSame('REPLACE', $copy['MetadataDirective']);
+        $this->assertSame(['owner' => '42', 'version' => '3'], $copy['Metadata'], 'replaced, not merged; keys lowercased');
+        $this->assertSame('"etag-1"', $copy['CopySourceIfMatch'], 'an object replaced in between is not overwritten');
+        $this->assertSame(['image/png', 'max-age=3600', 'inline', 'pt-BR', 'STANDARD_IA'], [$copy['ContentType'], $copy['CacheControl'], $copy['ContentDisposition'], $copy['ContentLanguage'], $copy['StorageClass']]);
+        $this->assertArrayNotHasKey('ServerSideEncryption', $copy, 'SSE-S3 comes back from the bucket default');
+        $this->assertArrayNotHasKey('ChecksumAlgorithm', $copy, 'R2 does not support it on CopyObject');
+    }
+
+    public function testSetMetadataKeepsAnSseKmsKeyAndLetsOptionsOverrideCarriedHeaders(): void
+    {
+        $this->installMockS3([
+            new Result(['ETag' => '"e"', 'ContentType' => 'image/png', 'StorageClass' => 'STANDARD', 'ServerSideEncryption' => 'aws:kms', 'SSEKMSKeyId' => 'arn:aws:kms:us-east-1:111122223333:key/k', 'BucketKeyEnabled' => true]),
+            new Result([]),
+        ]);
+
+        $this->assertTrue(S3Storage::setMetadata('a/x.png', [], ['ContentType' => 'image/webp', 'CopySourceIfMatch' => '"read-earlier"']));
+
+        $copy = $this->awsParams['CopyObject'][0];
+        $this->assertSame([], $copy['Metadata'], '[] removes every entry');
+        $this->assertSame('image/webp', $copy['ContentType']);
+        $this->assertSame('"read-earlier"', $copy['CopySourceIfMatch']);
+        $this->assertSame(['aws:kms', 'arn:aws:kms:us-east-1:111122223333:key/k', true], [$copy['ServerSideEncryption'], $copy['SSEKMSKeyId'], $copy['BucketKeyEnabled']]);
+        $this->assertArrayNotHasKey('StorageClass', $copy, 'STANDARD is the default');
+    }
+
+    public function testSetMetadataReportsAMissingOrChangedObject(): void
+    {
+        $this->installMockS3([
+            self::awsFailure(404, 'Not Found'),
+            new Result(['ETag' => '"e"']),
+            self::awsFailure(412, 'Precondition Failed'),
+        ]);
+
+        $this->assertFalse(S3Storage::setMetadata('a/missing.png', ['a' => 'b']));
+        $this->assertStringContainsString('does not exist', (string) S3Storage::getLastError());
+        $this->assertSame(['HeadObject'], $this->awsCommands, 'nothing is copied');
+
+        $this->assertFalse(S3Storage::setMetadata('a/x.png', ['a' => 'b']));
+        $this->assertStringContainsString('changed while', (string) S3Storage::getLastError());
+    }
+
+    /** @return array<string, array{0: array, 1: array}> metadata, options */
+    public static function refusedMetadataWrites(): array
+    {
+        return [
+            'non-ascii value'        => [['name' => 'relatório.pdf'], []],
+            'crlf in value'          => [['name' => "x\r\nx-amz-acl: public-read"], []],
+            'nul in value'           => [['name' => "x\0y"], []],
+            'leading space'          => [['name' => ' x'], []],
+            'trailing space'         => [['name' => 'x '], []],
+            'array value'            => [['name' => ['x']], []],
+            'null value'             => [['name' => null], []],
+            'bool value'             => [['name' => true], []],
+            'key with space'         => [['a b' => 'x'], []],
+            'key with colon'         => [['a:b' => 'x'], []],
+            'key with crlf'          => [["a\r\nb" => 'x'], []],
+            'non-ascii key'          => [['relatório' => 'x'], []],
+            'empty key'              => [['' => 'x'], []],
+            'list instead of map'    => [['x'], []],
+            'same key, two cases'    => [['Owner' => '1', 'owner' => '2'], []],
+            'over 2 KB'              => [['k' => str_repeat('v', 2048)], []],
+            'reserved Metadata'      => [[], ['Metadata' => ['a' => 'b']]],
+            'reserved CopySource'    => [[], ['CopySource' => 'other-bucket/secret.pdf']],
+            'reserved Directive'     => [[], ['metadatadirective' => 'COPY']],
+            'reserved Bucket'        => [[], ['Bucket' => 'other-bucket']],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('refusedMetadataWrites')]
+    public function testSetMetadataRefusesInvalidInputBeforeAnyRequest(array $metadata, array $options): void
+    {
+        $this->installMockS3([new Result(['ETag' => '"e"']), new Result([])]);
+
+        $this->assertFalse(S3Storage::setMetadata('a/x.png', $metadata, $options));
+        $this->assertSame([], $this->awsCommands);
+        $this->assertStringNotContainsString("\n", (string) S3Storage::getLastError(), 'no raw line break reaches the log');
+    }
+
+    public function testSetMetadataAcceptsExactly2048Bytes(): void
+    {
+        $this->installMockS3([new Result(['ETag' => '"e"']), new Result([])]);
+
+        $this->assertTrue(S3Storage::setMetadata('a/x.png', ['k' => str_repeat('v', 2047)]));
+    }
+
+    // ---------------------------------------------------------------------
+    // The CopyObject checksum algorithm. copy() always sent ChecksumAlgorithm=SHA256, and
+    // move()/rename() go through it; Cloudflare R2's S3 API compatibility list marks
+    // x-amz-checksum-algorithm as not implemented on CopyObject. AWS (and every other
+    // endpoint) keeps SHA-256; an R2 S3 API host gets none; setCopyChecksumAlgorithm()
+    // overrides both.
+    // ---------------------------------------------------------------------
+
+    /** Points the class at an R2 S3 API endpoint (region "auto"). Call before installMockS3(). */
+    private static function useR2Endpoint(string $endpoint = self::R2_ENDPOINT): void
+    {
+        self::assertTrue(S3Storage::setEndpoint($endpoint), 'precondition: a valid endpoint');
+        S3Storage::setRegion('auto');
+    }
+
+    /** The parameters of the $index-th CopyObject, without the SDK's own '@' entries. */
+    private function copyObjectParams(int $index = 0): array
+    {
+        return array_filter(
+            $this->awsParams['CopyObject'][$index] ?? [],
+            static fn ($name): bool => !str_starts_with((string) $name, '@'),
+            ARRAY_FILTER_USE_KEY
+        );
+    }
+
+    /** The x-amz-checksum-algorithm header the $index-th CopyObject carried ('' when none). */
+    private function copyObjectChecksumHeader(int $index = 0): string
+    {
+        return $this->awsRequests['CopyObject'][$index]->getHeaderLine('x-amz-checksum-algorithm');
+    }
+
+    /**
+     * The exact CopyObject parameters of copy('a/x.pdf', 'b/y.pdf') with its defaults. On R2 the
+     * no-overwrite condition is R2's own header, added by a middleware, so no IfNoneMatch.
+     */
+    private static function expectedCopyParams(?string $checksumAlgorithm, bool $onR2 = false): array
+    {
+        $params = [
+            'Bucket'            => self::TEST_BUCKET,
+            'Key'               => 'b/y.pdf',
+            'CopySource'        => self::TEST_BUCKET . '/a/x.pdf',
+            'MetadataDirective' => 'COPY',
+        ];
+        if ($checksumAlgorithm !== null) {
+            $params['ChecksumAlgorithm'] = $checksumAlgorithm;
+        }
+        $params['ContentType'] = 'application/pdf';
+        if (!$onR2) {
+            $params['IfNoneMatch'] = '*';
+        }
+
+        return $params;
+    }
+
+    /**
+     * The destination-condition headers the $index-th CopyObject carried on the wire: the
+     * standard If-None-Match and R2's cf-copy-destination-if-none-match, null when absent.
+     *
+     * @return array{if-none-match: ?string, cf-copy-destination-if-none-match: ?string}
+     */
+    private function copyObjectDestinationHeaders(int $index = 0): array
+    {
+        $request = $this->awsRequests['CopyObject'][$index];
+        $headers = [];
+        foreach (['if-none-match', 'cf-copy-destination-if-none-match'] as $name) {
+            $headers[$name] = $request->hasHeader($name) ? $request->getHeaderLine($name) : null;
+        }
+
+        return $headers;
+    }
+
+    /** What copyObjectDestinationHeaders() gives for a no-overwrite copy to AWS / any non-R2 endpoint. */
+    private const AWS_NO_OVERWRITE_HEADERS = ['if-none-match' => '*', 'cf-copy-destination-if-none-match' => null];
+
+    /** What copyObjectDestinationHeaders() gives for a no-overwrite copy to an R2 S3 API endpoint. */
+    private const R2_NO_OVERWRITE_HEADERS = ['if-none-match' => null, 'cf-copy-destination-if-none-match' => '*'];
+
+    /** What copyObjectDestinationHeaders() gives for an overwriting copy, on any endpoint. */
+    private const NO_DESTINATION_CONDITION = ['if-none-match' => null, 'cf-copy-destination-if-none-match' => null];
+
+    public function testCopyToAwsSendsExactlyTheParametersItAlwaysHasSha256Included(): void
+    {
+        $this->installMockS3([new Result(['ContentType' => 'application/pdf']), new Result([])]);
+
+        $this->assertTrue(S3Storage::copy('a/x.pdf', 'b/y.pdf'));
+
+        $this->assertSame(['HeadObject', 'CopyObject'], $this->awsCommands);
+        $this->assertSame(self::expectedCopyParams('SHA256'), $this->copyObjectParams());
+        $this->assertSame('SHA256', $this->copyObjectChecksumHeader());
+        $this->assertStringEndsWith('.amazonaws.com', $this->awsRequests['CopyObject'][0]->getUri()->getHost());
+    }
+
+    /** @return array<string, array{0: string}> */
+    public static function r2Endpoints(): array
+    {
+        return [
+            'account host'                 => [self::R2_ENDPOINT],
+            'EU jurisdiction'              => ['https://0123456789abcdef.eu.r2.cloudflarestorage.com'],
+            'FedRAMP jurisdiction'         => ['https://0123456789abcdef.fedramp.r2.cloudflarestorage.com'],
+            'upper case, trailing FQDN dot' => ['https://0123456789ABCDEF.R2.CloudflareStorage.com.'],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('r2Endpoints')]
+    public function testCopyToAnR2EndpointSendsNoChecksumAlgorithm(string $endpoint): void
+    {
+        self::useR2Endpoint($endpoint);
+        $this->installMockS3([new Result(['ContentType' => 'application/pdf']), new Result([])]);
+
+        $this->assertNull(S3Storage::getCopyChecksumAlgorithm());
+        $this->assertTrue(S3Storage::copy('a/x.pdf', 'b/y.pdf'));
+
+        $this->assertSame(self::expectedCopyParams(null, true), $this->copyObjectParams());
+        $this->assertSame('', $this->copyObjectChecksumHeader(), 'and nothing on the wire');
+        $this->assertSame(self::R2_NO_OVERWRITE_HEADERS, $this->copyObjectDestinationHeaders());
+        $this->assertSame(
+            strtolower(rtrim((string) parse_url($endpoint, PHP_URL_HOST), '.')),
+            strtolower(rtrim($this->awsRequests['CopyObject'][0]->getUri()->getHost(), '.')),
+            'the request really went to the R2 host'
+        );
+    }
+
+    /** @return array<string, array{0: string}> */
+    public static function nonR2Endpoints(): array
+    {
+        return [
+            'MinIO'                     => ['http://127.0.0.1:9000'],
+            'R2 bucket custom domain'   => ['https://files.example.com'],
+            'R2 public r2.dev URL'      => ['https://pub-0123456789abcdef.r2.dev'],
+            'look-alike suffix'         => ['https://0123.r2.cloudflarestorage.com.example.com'],
+            'look-alike label'          => ['https://0123.notr2.cloudflarestorage.com'],
+            'R2 domain without a label' => ['https://r2.cloudflarestorage.com'],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('nonR2Endpoints')]
+    public function testCopyToAnyOtherEndpointStillSendsSha256(string $endpoint): void
+    {
+        $this->assertTrue(S3Storage::setEndpoint($endpoint));
+        $this->installMockS3([new Result(['ContentType' => 'application/pdf']), new Result([])]);
+
+        $this->assertSame('SHA256', S3Storage::getCopyChecksumAlgorithm());
+        $this->assertTrue(S3Storage::copy('a/x.pdf', 'b/y.pdf'));
+
+        $this->assertSame(self::expectedCopyParams('SHA256'), $this->copyObjectParams());
+        $this->assertSame('SHA256', $this->copyObjectChecksumHeader());
+        $this->assertSame(self::AWS_NO_OVERWRITE_HEADERS, $this->copyObjectDestinationHeaders());
+    }
+
+    public function testSetCopyChecksumAlgorithmNullSendsNoneEvenToAws(): void
+    {
+        $this->assertTrue(S3Storage::setCopyChecksumAlgorithm(null));
+        $this->installMockS3([new Result(['ContentType' => 'application/pdf']), new Result([])]);
+
+        $this->assertNull(S3Storage::getCopyChecksumAlgorithm());
+        $this->assertTrue(S3Storage::copy('a/x.pdf', 'b/y.pdf'));
+
+        $this->assertSame(self::expectedCopyParams(null), $this->copyObjectParams());
+        $this->assertSame('', $this->copyObjectChecksumHeader());
+    }
+
+    public function testAnExplicitCopyChecksumAlgorithmIsSentEvenToR2(): void
+    {
+        self::useR2Endpoint();
+        $this->assertTrue(S3Storage::setCopyChecksumAlgorithm(' crc32 '));
+        $this->installMockS3([new Result(['ContentType' => 'application/pdf']), new Result([])]);
+
+        $this->assertSame('CRC32', S3Storage::getCopyChecksumAlgorithm(), 'trimmed and upper-cased');
+        $this->assertTrue(S3Storage::copy('a/x.pdf', 'b/y.pdf'));
+
+        $this->assertSame(self::expectedCopyParams('CRC32', true), $this->copyObjectParams());
+        $this->assertSame('CRC32', $this->copyObjectChecksumHeader());
+    }
+
+    public function testCopyChecksumAlgorithmResolvesFromTheEndpointUntilSetAndResetRestoresAuto(): void
+    {
+        $this->assertSame('SHA256', S3Storage::getCopyChecksumAlgorithm(), 'default: AWS');
+
+        $this->assertTrue(S3Storage::setEndpoint(self::R2_ENDPOINT));
+        $this->assertNull(S3Storage::getCopyChecksumAlgorithm(), 'auto on R2: none');
+        $this->assertTrue(S3Storage::setEndpoint(null));
+        $this->assertSame('SHA256', S3Storage::getCopyChecksumAlgorithm(), 'back on AWS');
+
+        $this->assertTrue(S3Storage::setCopyChecksumAlgorithm('SHA1'));
+        $this->assertTrue(S3Storage::setEndpoint(self::R2_ENDPOINT));
+        $this->assertSame('SHA1', S3Storage::getCopyChecksumAlgorithm(), 'an explicit setting ignores the endpoint');
+
+        $this->assertTrue(S3Storage::setCopyChecksumAlgorithm(' Auto '));
+        $this->assertNull(S3Storage::getCopyChecksumAlgorithm(), "'auto' (any case) restores the automatic rule");
+
+        S3Storage::setCopyChecksumAlgorithm(null);
+        S3Storage::reset();
+        $this->assertSame('SHA256', S3Storage::getCopyChecksumAlgorithm(), 'reset() restores auto (and AWS)');
+    }
+
+    public function testSetCopyChecksumAlgorithmKeepsTheCachedClient(): void
+    {
+        self::buildClientOffline();
+        $before = self::peekClient();
+        $this->assertNotNull($before, 'precondition: a client was built');
+
+        $this->assertTrue(S3Storage::setCopyChecksumAlgorithm(null));
+
+        $this->assertSame($before, self::peekClient(), 'the algorithm is per request, not baked into the client');
+    }
+
+    /** The ChecksumAlgorithm enum of CopyObject in the installed SDK's S3 API model. @return string[] */
+    private static function sdkCopyChecksumAlgorithms(): array
+    {
+        $client = new S3Client(['region' => 'us-east-1', 'version' => 'latest', 'credentials' => false]);
+        $shape = $client->getApi()->getOperation('CopyObject')->getInput()->getMember('ChecksumAlgorithm');
+
+        return $shape['enum'];
+    }
+
+    public function testTheAcceptedCopyChecksumAlgorithmsAreExactlyTheSdkModelsCopyObjectEnum(): void
+    {
+        $accepted = (new \ReflectionClassConstant(S3Storage::class, 'COPY_CHECKSUM_ALGORITHMS'))->getValue();
+        $model = self::sdkCopyChecksumAlgorithms();
+
+        $this->assertSame($model, $accepted, 'an SDK upgrade that changes the enum must be mirrored, in the same order');
+        $this->assertContains('CRC64NVME', $accepted);
+        $this->assertNotContains('NONE', $accepted);
+    }
+
+    /** @return array<string, array{0: string}> */
+    public static function sdkModelCopyChecksumAlgorithms(): array
+    {
+        $cases = [];
+        foreach (self::sdkCopyChecksumAlgorithms() as $algorithm) {
+            $cases[$algorithm] = [$algorithm];
+        }
+
+        return $cases;
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('sdkModelCopyChecksumAlgorithms')]
+    public function testSetCopyChecksumAlgorithmAcceptsEveryModelAlgorithmInAnyCaseAndStoresItUpperCase(string $algorithm): void
+    {
+        $this->assertTrue(S3Storage::setCopyChecksumAlgorithm($algorithm));
+        $this->assertSame($algorithm, S3Storage::getCopyChecksumAlgorithm());
+
+        $this->assertTrue(S3Storage::setCopyChecksumAlgorithm(' ' . strtolower($algorithm) . "\n"));
+        $this->assertSame($algorithm, S3Storage::getCopyChecksumAlgorithm(), 'trimmed, any case, stored upper-case');
+    }
+
+    /** @return array<string, array{0: string}> */
+    public static function refusedCopyChecksumAlgorithms(): array
+    {
+        return [
+            'empty'                 => [''],
+            'spaces only'           => ['   '],
+            'none as a word'        => ['none'],
+            'NONE'                  => ['NONE'],
+            'hyphenated'            => ['SHA-256'],
+            'inner space'           => ['SHA 256'],
+            'not an S3 algorithm'   => ['SHA384'],
+            'truncated name'        => ['CRC64'],
+            'auto with a suffix'    => ['auto2'],
+            'letters only, 32'      => [str_repeat('A', 32)],
+            'header splice'         => ["SHA256\r\nX-Amz-Acl: public-read"],
+            'over 32 chars'         => [str_repeat('A', 33)],
+            'non-ascii'             => ['SHA256é'],
+            'NUL inside'            => ["SHA\x00256"],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('refusedCopyChecksumAlgorithms')]
+    public function testSetCopyChecksumAlgorithmRefusesAnythingButTheModelAlgorithmsAndKeepsThePreviousOne(string $algorithm): void
+    {
+        foreach (['CRC32C', 'auto', null] as $previous) {
+            $this->assertTrue(S3Storage::setCopyChecksumAlgorithm($previous));
+            $before = S3Storage::getCopyChecksumAlgorithm();
+
+            $this->assertFalse(S3Storage::setCopyChecksumAlgorithm($algorithm));
+
+            $this->assertSame($before, S3Storage::getCopyChecksumAlgorithm(), 'the previous setting is kept: ' . var_export($previous, true));
+            $error = (string) S3Storage::getLastError();
+            $this->assertStringContainsString('[AWS S3] setCopyChecksumAlgorithm():', $error);
+            $this->assertStringContainsString('CRC32, CRC32C, SHA1, SHA256, CRC64NVME', $error, 'the message lists what is accepted');
+            $this->assertDoesNotMatchRegularExpression('/[\x00-\x1F\x7F]/', $error, 'no raw control byte reaches the log');
+        }
+    }
+
+    public function testCopyOptionsChecksumAlgorithmReplacesTheDefaultForThatCallOnly(): void
+    {
+        $this->installMockS3([
+            new Result(['ContentType' => 'application/pdf']), new Result([]),
+            new Result(['ContentType' => 'application/pdf']), new Result([]),
+            new Result(['ContentType' => 'application/pdf']), new Result([]),
+        ]);
+
+        $this->assertTrue(S3Storage::copy('a/x.pdf', 'b/y.pdf', false, true, ['ChecksumAlgorithm' => null]));
+        $this->assertTrue(S3Storage::copy('a/x.pdf', 'b/y.pdf', false, true, ['ChecksumAlgorithm' => 'CRC32C']));
+        $this->assertTrue(S3Storage::copy('a/x.pdf', 'b/y.pdf'));
+
+        $this->assertSame(self::expectedCopyParams(null), $this->copyObjectParams(0), 'null: none, and no null key either');
+        $this->assertSame('', $this->copyObjectChecksumHeader(0));
+        $this->assertSame(self::expectedCopyParams('CRC32C'), $this->copyObjectParams(1));
+        $this->assertSame('CRC32C', $this->copyObjectChecksumHeader(1));
+        $this->assertSame(self::expectedCopyParams('SHA256'), $this->copyObjectParams(2), 'the next call is back to the default');
+    }
+
+    /** @return array<string, array{0: ?string, 1: string, 2: string}> endpoint, per-call value, header sent */
+    public static function perCallChecksumAlgorithmsInAnyCase(): array
+    {
+        return [
+            'AWS, lower case'          => [null, 'crc32', 'CRC32'],
+            'AWS, mixed case, padded'  => [null, " Sha1\t", 'SHA1'],
+            'AWS, newer algorithm'     => [null, 'xxhash128', 'XXHASH128'],
+            'R2, lower case'           => [self::R2_ENDPOINT, 'sha256', 'SHA256'],
+            'MinIO, lower case'        => ['http://127.0.0.1:9000', 'crc64nvme', 'CRC64NVME'],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('perCallChecksumAlgorithmsInAnyCase')]
+    public function testCopyOptionsChecksumAlgorithmIsMatchedInAnyCaseAndSentUpperCase(?string $endpoint, string $value, string $sent): void
+    {
+        if ($endpoint !== null) {
+            $this->assertTrue(S3Storage::setEndpoint($endpoint));
+        }
+        $this->installMockS3([new Result(['ContentType' => 'application/pdf']), new Result([])]);
+
+        $this->assertTrue(S3Storage::copy('a/x.pdf', 'b/y.pdf', false, true, ['ChecksumAlgorithm' => $value]));
+
+        $this->assertSame($sent, $this->copyObjectParams()['ChecksumAlgorithm'] ?? null);
+        $this->assertSame($sent, $this->copyObjectChecksumHeader());
+    }
+
+    /** @return array<string, array{0: mixed}> */
+    public static function refusedPerCallChecksumAlgorithms(): array
+    {
+        return [
+            'empty string'         => [''],
+            'spaces only'          => ['  '],
+            'none as a word'       => ['none'],
+            'auto (setter only)'   => ['auto'],
+            'hyphenated'           => ['SHA-256'],
+            'not an S3 algorithm'  => ['SHA384'],
+            'header splice'        => ["SHA256\r\nX-Amz-Acl: public-read"],
+            'false'                => [false],
+            'integer'              => [256],
+            'array'                => [['SHA256']],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('refusedPerCallChecksumAlgorithms')]
+    public function testCopyRefusesAnInvalidOptionsChecksumAlgorithmBeforeAnyRequest(mixed $value): void
+    {
+        foreach ([null, self::R2_ENDPOINT] as $endpoint) {
+            $this->assertTrue(S3Storage::setEndpoint($endpoint));
+            $this->awsCommands = [];
+            $this->installMockS3([new Result(['ContentType' => 'application/pdf']), new Result([]), new Result([])]);
+
+            $this->assertFalse(S3Storage::copy('a/x.pdf', 'b/y.pdf', false, true, ['ChecksumAlgorithm' => $value]));
+            $this->assertFalse(S3Storage::move('a/x.pdf', 'b/y.pdf', false, true, ['ChecksumAlgorithm' => $value]));
+
+            $this->assertSame([], $this->awsCommands, 'nothing was sent: no HeadObject, no CopyObject, no DeleteObject');
+            $error = (string) S3Storage::getLastError();
+            $this->assertStringContainsString("[AWS S3] copy(): \$options['ChecksumAlgorithm']", $error);
+            $this->assertStringContainsString('CRC32, CRC32C, SHA1, SHA256, CRC64NVME', $error);
+            $this->assertDoesNotMatchRegularExpression('/[\x00-\x1F\x7F]/', $error, 'no raw control byte reaches the log');
+        }
+    }
+
+    public function testAnInvalidOptionsChecksumAlgorithmDoesNotChangeTheSetting(): void
+    {
+        $this->assertTrue(S3Storage::setCopyChecksumAlgorithm('CRC32C'));
+        $this->installMockS3([new Result(['ContentType' => 'application/pdf']), new Result([])]);
+
+        $this->assertFalse(S3Storage::copy('a/x.pdf', 'b/y.pdf', false, true, ['ChecksumAlgorithm' => '']));
+        $this->assertTrue(S3Storage::copy('a/x.pdf', 'b/y.pdf'));
+
+        $this->assertSame('CRC32C', S3Storage::getCopyChecksumAlgorithm());
+        $this->assertSame(['HeadObject', 'CopyObject'], $this->awsCommands, 'only the valid call reached AWS');
+        $this->assertSame('CRC32C', $this->copyObjectChecksumHeader());
+    }
+
+    /**
+     * @return array<string, array{0: ?string, 1: string|null, 2: ?string, 3: bool}> endpoint,
+     *         setting ('auto' = untouched), expected algorithm, whether the endpoint is R2
+     */
+    public static function moveAndRenameChecksumCases(): array
+    {
+        return [
+            'AWS, default'            => [null, 'auto', 'SHA256', false],
+            'R2, default'             => [self::R2_ENDPOINT, 'auto', null, true],
+            'R2 EU, default'          => ['https://0123456789abcdef.eu.r2.cloudflarestorage.com', 'auto', null, true],
+            'AWS, setter null'        => [null, null, null, false],
+            'R2, setter SHA256'       => [self::R2_ENDPOINT, 'SHA256', 'SHA256', true],
+            'MinIO, default'          => ['http://127.0.0.1:9000', 'auto', 'SHA256', false],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('moveAndRenameChecksumCases')]
+    public function testMoveAndRenameSendTheResolvedCopyChecksumAlgorithm(?string $endpoint, ?string $setting, ?string $expected, bool $onR2): void
+    {
+        if ($endpoint !== null) {
+            $this->assertTrue(S3Storage::setEndpoint($endpoint));
+        }
+        $this->assertTrue(S3Storage::setCopyChecksumAlgorithm($setting));
+        $this->installMockS3([
+            new Result(['ContentType' => 'application/pdf']), new Result([]), new Result([]), // move()
+            new Result(['ContentType' => 'application/pdf']), new Result([]), new Result([]), // rename()
+        ]);
+
+        $this->assertTrue(S3Storage::move('a/x.pdf', 'b/y.pdf'));
+        $this->assertTrue(S3Storage::rename('b/y.pdf', 'b/z.pdf'));
+
+        $this->assertSame(
+            ['HeadObject', 'CopyObject', 'DeleteObject', 'HeadObject', 'CopyObject', 'DeleteObject'],
+            $this->awsCommands,
+            'each copy succeeded, so each source was deleted'
+        );
+        $this->assertSame(self::expectedCopyParams($expected, $onR2), $this->copyObjectParams(0), 'move()');
+        $this->assertSame(
+            array_replace(self::expectedCopyParams($expected, $onR2), ['Key' => 'b/z.pdf', 'CopySource' => self::TEST_BUCKET . '/b/y.pdf']),
+            $this->copyObjectParams(1),
+            'rename()'
+        );
+        $this->assertSame((string) $expected, $this->copyObjectChecksumHeader(0));
+        $this->assertSame((string) $expected, $this->copyObjectChecksumHeader(1));
+        $destination = $onR2 ? self::R2_NO_OVERWRITE_HEADERS : self::AWS_NO_OVERWRITE_HEADERS;
+        $this->assertSame($destination, $this->copyObjectDestinationHeaders(0), 'move() guards the destination');
+        $this->assertSame($destination, $this->copyObjectDestinationHeaders(1), 'rename() guards the destination');
+        $this->assertSame(['a/x.pdf', 'b/y.pdf'], array_column($this->awsParams['DeleteObject'], 'Key'));
+    }
+
+    public function testSetMetadataSendsNoChecksumAlgorithmWhateverTheCopySetting(): void
+    {
+        $this->assertTrue(S3Storage::setCopyChecksumAlgorithm('SHA256'));
+        $this->installMockS3([new Result(['ETag' => '"e"', 'ContentType' => 'image/png']), new Result([])]);
+
+        $this->assertTrue(S3Storage::setMetadata('a/x.png', ['owner' => '42']));
+
+        $this->assertArrayNotHasKey('ChecksumAlgorithm', $this->copyObjectParams());
+        $this->assertSame('', $this->copyObjectChecksumHeader());
+    }
+
+    /**
+     * What else goes to R2, with the installed SDK's default flexible checksums
+     * (request_checksum_calculation = when_supported): upload() sends the SHA-256 it computes
+     * (R2 supports SHA-256 on PutObject) and the SDK adds no CRC32 next to it; CreateMultipartUpload
+     * and CompleteMultipartUpload carry no checksum header; presigned PUT and UploadPart URLs carry
+     * no checksum parameter or header (the SDK leaves its checksum step out of a presign). Pinned
+     * so an SDK upgrade that changes any of this shows up here.
+     */
+    public function testOtherR2WritesCarryNoChecksumBeyondTheUploadSha256(): void
+    {
+        self::useR2Endpoint();
+        $this->installMockS3([
+            new Result([]),                    // PutObject
+            new Result(['UploadId' => 'up-1']), // CreateMultipartUpload
+            new Result([]),                    // CompleteMultipartUpload
+        ]);
+        $checksumHeaders = static function (\Psr\Http\Message\RequestInterface|array $request): array {
+            $names = array_keys($request instanceof \Psr\Http\Message\RequestInterface ? $request->getHeaders() : $request);
+
+            return array_values(array_filter(
+                array_map('strtolower', $names),
+                static fn (string $name): bool => str_starts_with($name, 'x-amz-checksum-') || str_starts_with($name, 'x-amz-sdk-checksum-') || $name === 'x-amz-trailer'
+            ));
+        };
+
+        $this->assertIsString(S3Storage::upload('a/b.txt', $this->tempFile()));
+        $this->assertSame('up-1', S3Storage::createMultipartUpload('v/big.mp4'));
+        $this->assertTrue(S3Storage::completeMultipartUpload('v/big.mp4', 'up-1', [['PartNumber' => 1, 'ETag' => '"e1"']]));
+        $put = S3Storage::presignedPutRequest('a/x.png', 60, 'image/png');
+        $part = S3Storage::presignedUploadPartUrl('v/big.mp4', 'up-1', 1, 60);
+
+        $putHeaders = $checksumHeaders($this->awsRequests['PutObject'][0]);
+        sort($putHeaders);
+        $this->assertSame(['x-amz-checksum-sha256', 'x-amz-sdk-checksum-algorithm'], $putHeaders);
+        $this->assertSame('SHA256', $this->awsRequests['PutObject'][0]->getHeaderLine('x-amz-sdk-checksum-algorithm'));
+        $this->assertSame([], $checksumHeaders($this->awsRequests['CreateMultipartUpload'][0]));
+        $this->assertSame([], $checksumHeaders($this->awsRequests['CompleteMultipartUpload'][0]));
+        $this->assertSame([], $checksumHeaders($put['headers']));
+        $this->assertSame([], $checksumHeaders(self::queryOf($put['url'])));
+        $this->assertSame([], $checksumHeaders(self::queryOf($part)));
+        $this->assertSame(['PutObject', 'CreateMultipartUpload', 'CompleteMultipartUpload'], $this->awsCommands, 'presigning sent nothing');
+    }
+
+    // ---------------------------------------------------------------------
+    // R2 detection follows the client that sends the request: an R2 endpoint the SDK configured
+    // by itself (AWS_ENDPOINT_URL_S3, AWS_ENDPOINT_URL, endpoint_url in the shared config) used
+    // to be missed, because only setEndpoint()'s value was looked at.
+    // ---------------------------------------------------------------------
+
+    /** @return array<string, array{0: array<string, string>, 1: ?string, 2: string}> env, config ini, R2 host */
+    public static function sdkConfiguredR2Endpoints(): array
+    {
+        return [
+            'AWS_ENDPOINT_URL_S3'           => [['AWS_ENDPOINT_URL_S3' => self::R2_ENDPOINT], null, '0123456789abcdef.r2.cloudflarestorage.com'],
+            'AWS_ENDPOINT_URL (EU)'         => [['AWS_ENDPOINT_URL' => 'https://0123456789abcdef.eu.r2.cloudflarestorage.com/'], null, '0123456789abcdef.eu.r2.cloudflarestorage.com'],
+            'endpoint_url in the profile'   => [[], "[default]\nendpoint_url = " . self::R2_ENDPOINT . "\n", '0123456789abcdef.r2.cloudflarestorage.com'],
+            'endpoint_url under services s3' => [[], "[default]\nservices = r2\n\n[services r2]\ns3 =\n  endpoint_url = https://0123456789ABCDEF.R2.cloudflarestorage.com\n", '0123456789abcdef.r2.cloudflarestorage.com'],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('sdkConfiguredR2Endpoints')]
+    public function testAnR2EndpointConfiguredThroughTheSdkIsDetected(array $env, ?string $configIni, string $host): void
+    {
+        $this->isolateAwsConfiguration($configIni);
+        foreach ($env as $name => $value) {
+            $this->setEnv($name, $value);
+        }
+        S3Storage::setRegion('auto');
+
+        $this->assertNull(S3Storage::getEndpoint(), 'precondition: setEndpoint() was never called');
+        $this->assertNull(S3Storage::getCopyChecksumAlgorithm(), 'before any client exists');
+        $this->installMockOnTheClassClient([new Result(['ContentType' => 'application/pdf']), new Result([])]);
+        $this->assertNull(S3Storage::getCopyChecksumAlgorithm(), 'from the cached client');
+
+        $this->assertTrue(S3Storage::copy('a/x.pdf', 'b/y.pdf'));
+
+        // No setEndpoint(), so virtual-host style: the bucket is in front of the R2 host.
+        $this->assertSame(self::TEST_BUCKET . '.' . $host, strtolower($this->awsRequests['CopyObject'][0]->getUri()->getHost()), 'the request really went to R2');
+        $this->assertSame(self::expectedCopyParams(null, true), $this->copyObjectParams());
+        $this->assertFalse($this->awsRequests['CopyObject'][0]->hasHeader('x-amz-checksum-algorithm'));
+        $this->assertSame(self::R2_NO_OVERWRITE_HEADERS, $this->copyObjectDestinationHeaders());
+    }
+
+    public function testTheAnswerFollowsTheCachedClientUntilItIsRebuilt(): void
+    {
+        $this->isolateAwsConfiguration();
+        $this->setEnv('AWS_ENDPOINT_URL_S3', self::R2_ENDPOINT);
+        $this->installMockOnTheClassClient([]);
+
+        $this->setEnv('AWS_ENDPOINT_URL_S3', null);
+        $this->assertNull(S3Storage::getCopyChecksumAlgorithm(), 'the cached client still sends to R2');
+
+        S3Storage::setRegion('us-east-1'); // drops the client
+        $this->assertSame('SHA256', S3Storage::getCopyChecksumAlgorithm(), 'the next client goes to AWS');
+    }
+
+    /** @return array<string, array{0: array<string, string>, 1: ?string, 2: string}> env, setEndpoint(), host suffix */
+    public static function sdkConfiguredNonR2Cases(): array
+    {
+        return [
+            'look-alike host in AWS_ENDPOINT_URL_S3' => [['AWS_ENDPOINT_URL_S3' => 'https://0123.r2.cloudflarestorage.com.example.com'], null, '.example.com'],
+            'MinIO in AWS_ENDPOINT_URL'              => [['AWS_ENDPOINT_URL' => 'http://127.0.0.1:9000'], null, '127.0.0.1'],
+            'setEndpoint() wins over an R2 env'      => [['AWS_ENDPOINT_URL_S3' => self::R2_ENDPOINT], 'http://127.0.0.1:9000', '127.0.0.1'],
+            'configured endpoints ignored'           => [['AWS_ENDPOINT_URL_S3' => self::R2_ENDPOINT, 'AWS_IGNORE_CONFIGURED_ENDPOINT_URLS' => 'true'], null, '.amazonaws.com'],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('sdkConfiguredNonR2Cases')]
+    public function testAnSdkConfiguredEndpointThatIsNotR2KeepsTheAwsBehaviour(array $env, ?string $endpoint, string $hostSuffix): void
+    {
+        $this->isolateAwsConfiguration();
+        foreach ($env as $name => $value) {
+            $this->setEnv($name, $value);
+        }
+        if ($endpoint !== null) {
+            $this->assertTrue(S3Storage::setEndpoint($endpoint));
+        }
+
+        $this->assertSame('SHA256', S3Storage::getCopyChecksumAlgorithm(), 'before any client exists');
+        $this->installMockOnTheClassClient([new Result(['ContentType' => 'application/pdf']), new Result([])]);
+        $this->assertSame('SHA256', S3Storage::getCopyChecksumAlgorithm(), 'from the cached client');
+
+        $this->assertTrue(S3Storage::copy('a/x.pdf', 'b/y.pdf'));
+
+        $this->assertStringEndsWith($hostSuffix, $this->awsRequests['CopyObject'][0]->getUri()->getHost());
+        $this->assertSame(self::expectedCopyParams('SHA256'), $this->copyObjectParams());
+        $this->assertSame('SHA256', $this->copyObjectChecksumHeader());
+        $this->assertSame(self::AWS_NO_OVERWRITE_HEADERS, $this->copyObjectDestinationHeaders());
+    }
+
+    // ---------------------------------------------------------------------
+    // setEndpoint() stores the scheme lower-case. It used to lower-case it only to validate it
+    // and store the raw value, so "HTTPS://host" was accepted and then refused by the SDK
+    // ("not a valid URI") on every call.
+    // ---------------------------------------------------------------------
+
+    /** @return array<string, array{0: string, 1: string}> given, stored */
+    public static function upperCaseSchemeEndpoints(): array
+    {
+        return [
+            'HTTPS, R2'                  => ['HTTPS://0123456789abcdef.r2.cloudflarestorage.com', self::R2_ENDPOINT],
+            'mixed case, host kept'      => ['HtTpS://0123456789ABCDEF.R2.CloudflareStorage.com/', 'https://0123456789ABCDEF.R2.CloudflareStorage.com'],
+            'HTTP, port and path prefix' => ['HTTP://Minio.Internal:9000/S3/', 'http://Minio.Internal:9000/S3'],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('upperCaseSchemeEndpoints')]
+    public function testSetEndpointStoresTheSchemeLowerCaseSoTheSdkAcceptsIt(string $given, string $stored): void
+    {
+        $this->assertTrue(S3Storage::setEndpoint($given));
+        $this->assertSame($stored, S3Storage::getEndpoint());
+
+        $client = $this->installMockOnTheClassClient([new Result(['ContentType' => 'application/pdf']), new Result([])]);
+        $this->assertSame(strtolower($stored), strtolower(rtrim((string) $client->getEndpoint(), '/')), 'the SDK took the endpoint (it lower-cases the host itself)');
+
+        $this->assertTrue(S3Storage::copy('a/x.pdf', 'b/y.pdf'), (string) S3Storage::getLastError());
+        $this->assertSame(strtolower((string) parse_url($stored, PHP_URL_HOST)), strtolower($this->awsRequests['CopyObject'][0]->getUri()->getHost()));
+    }
+
+    // ---------------------------------------------------------------------
+    // The no-overwrite condition of copy()/move()/rename() on R2. R2's S3 API compatibility list
+    // does not list If-None-Match for CopyObject; R2 documents its own (beta)
+    // cf-copy-destination-if-none-match instead. An R2 endpoint gets that header INSTEAD of
+    // If-None-Match; AWS and every other endpoint are unchanged.
+    // ---------------------------------------------------------------------
+
+    /**
+     * The headers of a request without the ones that vary per run or per client (signature,
+     * date, user agent, invocation id, retry counter, payload hash), names lower-case, sorted.
+     *
+     * @return array<string, string>
+     */
+    private static function stableWireHeaders(\Psr\Http\Message\RequestInterface $request): array
+    {
+        $volatile = ['authorization', 'x-amz-date', 'user-agent', 'x-amz-user-agent', 'amz-sdk-invocation-id', 'aws-sdk-invocation-id', 'amz-sdk-request', 'aws-sdk-retry', 'x-amz-content-sha256'];
+        $headers = [];
+        foreach ($request->getHeaders() as $name => $values) {
+            if (!in_array(strtolower($name), $volatile, true)) {
+                $headers[strtolower($name)] = implode(', ', $values);
+            }
+        }
+        ksort($headers);
+
+        return $headers;
+    }
+
+    public function testANoOverwriteCopyToR2SendsCloudflaresDestinationHeaderInsteadOfIfNoneMatch(): void
+    {
+        self::useR2Endpoint();
+        $this->installMockOnTheClassClient([
+            new Result(['ContentType' => 'application/pdf']), new Result([]),
+            new Result(['ContentType' => 'application/pdf']), new Result([]),
+        ]);
+
+        $this->assertTrue(S3Storage::copy('a/x.pdf', 'b/y.pdf'));
+        $this->assertTrue(S3Storage::copy('a/x.pdf', 'b/y.pdf', true));
+
+        $this->assertSame([
+            'cf-copy-destination-if-none-match' => '*',
+            'content-type'                      => 'application/pdf',
+            'host'                              => '0123456789abcdef.r2.cloudflarestorage.com',
+            'x-amz-copy-source'                 => self::TEST_BUCKET . '/a/x.pdf',
+            'x-amz-metadata-directive'          => 'COPY',
+        ], self::stableWireHeaders($this->awsRequests['CopyObject'][0]), 'no-overwrite: the cf header, no If-None-Match');
+        $this->assertStringContainsString(
+            'cf-copy-destination-if-none-match;',
+            $this->awsRequests['CopyObject'][0]->getHeaderLine('Authorization'),
+            'added before signing, so it is a signed header'
+        );
+        $this->assertSame(self::expectedCopyParams(null, true), $this->copyObjectParams(0));
+        $this->assertSame(self::NO_DESTINATION_CONDITION, $this->copyObjectDestinationHeaders(1), 'overwrite: neither header');
+    }
+
+    /** @return array<string, array{0: ?string, 1: string}> endpoint, host */
+    public static function nonR2DestinationConditionEndpoints(): array
+    {
+        return [
+            'AWS'        => [null, self::TEST_BUCKET . '.s3.amazonaws.com'],
+            'MinIO'      => ['http://127.0.0.1:9000', '127.0.0.1:9000'],
+            'look-alike' => ['https://0123.r2.cloudflarestorage.com.example.com', '0123.r2.cloudflarestorage.com.example.com'],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('nonR2DestinationConditionEndpoints')]
+    public function testANoOverwriteCopyToAnyOtherEndpointStillSendsOnlyIfNoneMatch(?string $endpoint, string $host): void
+    {
+        $this->isolateAwsConfiguration();
+        if ($endpoint !== null) {
+            $this->assertTrue(S3Storage::setEndpoint($endpoint));
+        }
+        $this->installMockOnTheClassClient([
+            new Result(['ContentType' => 'application/pdf']), new Result([]),
+            new Result(['ContentType' => 'application/pdf']), new Result([]),
+        ]);
+
+        $this->assertTrue(S3Storage::copy('a/x.pdf', 'b/y.pdf'));
+        $this->assertTrue(S3Storage::copy('a/x.pdf', 'b/y.pdf', true));
+
+        $this->assertSame([
+            'content-type'             => 'application/pdf',
+            'host'                     => $host,
+            'if-none-match'            => '*',
+            'x-amz-checksum-algorithm' => 'SHA256',
+            'x-amz-copy-source'        => self::TEST_BUCKET . '/a/x.pdf',
+            'x-amz-metadata-directive' => 'COPY',
+        ], self::stableWireHeaders($this->awsRequests['CopyObject'][0]), 'exactly the headers copy() has always sent');
+        $this->assertSame(self::expectedCopyParams('SHA256'), $this->copyObjectParams(0));
+        $this->assertSame(self::NO_DESTINATION_CONDITION, $this->copyObjectDestinationHeaders(1), 'overwrite: neither header');
+    }
+
+    public function testR2RefusingTheDestinationConditionIsAnExistingDestinationAndKeepsTheSource(): void
+    {
+        self::useR2Endpoint();
+        $this->installMockS3([
+            new Result(['ContentType' => 'application/pdf']), self::awsFailure(412, 'PreconditionFailed'), // copy()
+            new Result(['ContentType' => 'application/pdf']), self::awsFailure(412, 'PreconditionFailed'), // move()
+            new Result(['ContentType' => 'application/pdf']), self::awsFailure(412, 'PreconditionFailed'), // rename()
+            new Result([]), new Result([]),                                                                // a DeleteObject, were one ever sent
+        ]);
+
+        $this->assertFalse(S3Storage::copy('a/x.pdf', 'b/y.pdf'));
+        $this->assertStringContainsString("The object 'b/y.pdf' in bucket '" . self::TEST_BUCKET . "' already exists and overwrite is disabled", (string) S3Storage::getLastError());
+        $this->assertFalse(S3Storage::move('a/x.pdf', 'b/y.pdf'));
+        $this->assertStringContainsString('already exists and overwrite is disabled', (string) S3Storage::getLastError());
+        $this->assertFalse(S3Storage::rename('a/x.pdf', 'b/y.pdf'));
+
+        $this->assertNotContains('DeleteObject', $this->awsCommands, 'the source is never deleted');
+        foreach ([0, 1, 2] as $index) {
+            $this->assertSame(self::R2_NO_OVERWRITE_HEADERS, $this->copyObjectDestinationHeaders($index));
+        }
+    }
+
+    public function testAnR2ConflictIsStillAnErrorThatKeepsTheSource(): void
+    {
+        // 409 (ConditionalRequestConflict: a concurrent write) is not the "destination exists"
+        // case: copy() reports the service's error, as it always has, and move() keeps the source.
+        self::useR2Endpoint();
+        $this->installMockS3([
+            new Result(['ContentType' => 'application/pdf']), self::awsFailure(409, 'ConditionalRequestConflict'),
+            new Result(['ContentType' => 'application/pdf']), self::awsFailure(409, 'ConditionalRequestConflict'), new Result([]),
+        ]);
+
+        $this->assertFalse(S3Storage::copy('a/x.pdf', 'b/y.pdf'));
+        $error = (string) S3Storage::getLastError();
+        $this->assertStringContainsString("[AWS S3] copy(): Error copying 'a/x.pdf'", $error);
+        $this->assertStringNotContainsString('already exists', $error);
+        $this->assertFalse(S3Storage::move('a/x.pdf', 'b/y.pdf'));
+        $this->assertNotContains('DeleteObject', $this->awsCommands);
+    }
+
+    public function testTheR2DestinationHeaderStaysOnItsOwnCommandAndCall(): void
+    {
+        $this->isolateAwsConfiguration();
+        self::useR2Endpoint();
+        $client = $this->installMockOnTheClassClient([
+            new Result(['ContentType' => 'application/pdf']), new Result([]), new Result([]), // move(): Head, Copy, Delete
+            new Result(['ETag' => '"e"', 'ContentType' => 'image/png']), new Result([]),     // setMetadata(): Head, Copy
+            new Result(['ContentType' => 'application/pdf']), new Result([]),               // copy() overwriting
+            new Result([]),                                                                 // delete()
+        ]);
+        $handlersBefore = (string) $client->getHandlerList();
+
+        $this->assertTrue(S3Storage::move('a/x.pdf', 'b/y.pdf'));
+        $this->assertTrue(S3Storage::setMetadata('a/x.png', ['owner' => '42']));
+        $this->assertTrue(S3Storage::copy('a/x.pdf', 'b/z.pdf', true));
+        $this->assertTrue(S3Storage::delete('b/z.pdf'));
+
+        $this->assertSame($handlersBefore, (string) $client->getHandlerList(), "the client's own handler list is untouched");
+        $this->assertStringNotContainsString('r2_copy_destination_if_none_match', $handlersBefore);
+        $this->assertSame(self::R2_NO_OVERWRITE_HEADERS, $this->copyObjectDestinationHeaders(0), 'move()');
+        $this->assertSame(self::NO_DESTINATION_CONDITION, $this->copyObjectDestinationHeaders(1), 'setMetadata() (its own CopyObject)');
+        $this->assertSame(self::NO_DESTINATION_CONDITION, $this->copyObjectDestinationHeaders(2), 'the overwriting copy() after it');
+        foreach (['HeadObject', 'DeleteObject'] as $command) {
+            foreach ($this->awsRequests[$command] as $request) {
+                $this->assertFalse($request->hasHeader('cf-copy-destination-if-none-match'), $command);
+            }
+        }
+
+        // The very next call to a non-R2 endpoint, in the same process.
+        $this->assertTrue(S3Storage::setEndpoint(null));
+        S3Storage::setRegion('us-east-1');
+        $this->awsParams = [];
+        $this->awsRequests = [];
+        $this->installMockOnTheClassClient([new Result(['ContentType' => 'application/pdf']), new Result([])]);
+
+        $this->assertTrue(S3Storage::copy('a/x.pdf', 'b/y.pdf'));
+
+        $this->assertSame(self::AWS_NO_OVERWRITE_HEADERS, $this->copyObjectDestinationHeaders(0), 'AWS: If-None-Match only');
+        $this->assertSame(self::expectedCopyParams('SHA256'), $this->copyObjectParams(0));
     }
 }

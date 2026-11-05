@@ -36,7 +36,8 @@
     "ext-libxml": "Necessário para parsing de XML",
     "ext-intl": "Converte hosts internacionalizados para punycode (URL::getFormattedUrl)",
     "ext-fileinfo": "Detecção de content-type no upload (S3Storage)",
-    "ext-iconv": "Code pages que o mbstring não tem (DBF: CP437, CP852, CP1250)"
+    "ext-iconv": "Code pages que o mbstring não tem (DBF: CP437, CP852, CP1250)",
+    "ext-redis": "Contadores do RateLimiter no Redis, compartilhados entre servidores (RedisRateLimitStore::fromPhpRedis)"
   },
   "autoload": {
     "psr-4": {

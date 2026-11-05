@@ -21,7 +21,16 @@ use Aws\Exception\AwsException;
  * - Query the class default region.
  * - Point the client at a custom S3-compatible endpoint (MinIO, Ceph, LocalStack …)
  *   via setEndpoint(), with path-style addressing handled by setUsePathStyleEndpoint().
+ * - Cloudflare R2 through its S3 API host (setEndpoint(), or the SDK's own AWS_ENDPOINT_URL_S3 /
+ *   AWS_ENDPOINT_URL / endpoint_url configuration; region "auto"): copy(), move() and rename()
+ *   leave out the checksum algorithm that R2 does not support on CopyObject, and guard a
+ *   no-overwrite copy with R2's cf-copy-destination-if-none-match header instead of the standard
+ *   If-None-Match. See setCopyChecksumAlgorithm() for other services with the same limitation.
  * - Bucket creation.
+ * - Presigned GET and PUT URLs (the PUT can bind its Content-Type and metadata), built locally.
+ * - Multipart uploads whose parts the client uploads through presigned URLs: create, presign a
+ *   part, list the parts uploaded so far, complete, abort.
+ * - Read and replace an object's user metadata.
  * - Register and query the last error message.
  *
  * Return conventions:
@@ -100,6 +109,79 @@ class S3Storage
      */
     private const COPY_RESERVED_OPTIONS = ['Bucket', 'Key', 'CopySource', 'MetadataDirective', 'IfNoneMatch'];
 
+    /** $options keys presignedGetUrl() owns. @var string[] */
+    private const PRESIGN_GET_RESERVED_OPTIONS = ['Bucket', 'Key'];
+
+    /**
+     * $options keys presignedPutRequest() owns: ContentType and Metadata are its own validated
+     * arguments, and Body/SourceFile make no sense in a URL someone else uploads through.
+     *
+     * @var string[]
+     */
+    private const PRESIGN_PUT_RESERVED_OPTIONS = ['Bucket', 'Key', 'ContentType', 'Metadata', 'Body', 'SourceFile'];
+
+    /** $options keys createMultipartUpload() owns. @var string[] */
+    private const MULTIPART_CREATE_RESERVED_OPTIONS = ['Bucket', 'Key'];
+
+    /**
+     * $options keys setMetadata() owns: the copy-to-self is built from its own arguments, and
+     * Metadata is the validated $metadata.
+     *
+     * @var string[]
+     */
+    private const SET_METADATA_RESERVED_OPTIONS = ['Bucket', 'Key', 'CopySource', 'MetadataDirective', 'Metadata'];
+
+    /** The longest a SigV4 presigned URL may live: 7 days (S3 and R2 alike). */
+    private const PRESIGN_MAX_SECONDS = 604800;
+
+    /** S3's highest part number, and the most parts one multipart upload may have. */
+    private const MAX_PART_NUMBER = 10000;
+
+    /** S3's limit on user metadata: the bytes of every key and value together. */
+    private const USER_METADATA_MAX_BYTES = 2048;
+
+    /**
+     * System headers setMetadata() carries over from the object's HeadObject, because
+     * MetadataDirective=REPLACE replaces them too: without them a copy-to-self would come out as
+     * binary/octet-stream with no Cache-Control or Content-Disposition.
+     *
+     * @var string[]
+     */
+    private const PRESERVED_SYSTEM_HEADERS = [
+        'ContentType', 'CacheControl', 'ContentDisposition', 'ContentEncoding', 'ContentLanguage', 'WebsiteRedirectLocation',
+    ];
+
+    /** The setCopyChecksumAlgorithm() value that selects the automatic default. */
+    private const COPY_CHECKSUM_AUTO = 'auto';
+
+    /**
+     * The values S3 defines for CopyObject's ChecksumAlgorithm (x-amz-checksum-algorithm): the
+     * ChecksumAlgorithm enum of the installed SDK's S3 API model (aws-sdk-php 3.388), which is
+     * also the list in AWS's CopyObject reference. The SDK does not enforce that enum itself, so
+     * anything outside it would go on the wire exactly as given.
+     *
+     * @var string[]
+     */
+    private const COPY_CHECKSUM_ALGORITHMS = [
+        'CRC32', 'CRC32C', 'SHA1', 'SHA256', 'CRC64NVME', 'SHA512', 'MD5', 'XXHASH64', 'XXHASH3', 'XXHASH128',
+    ];
+
+    /**
+     * Cloudflare R2's header for a CopyObject that must not replace an existing destination
+     * (https://developers.cloudflare.com/r2/api/s3/extensions/, in beta). copy() sends it with
+     * the value '*' in place of the standard If-None-Match on an R2 S3 API endpoint.
+     */
+    private const R2_COPY_DESTINATION_IF_NONE_MATCH = 'cf-copy-destination-if-none-match';
+
+    /** Name of the per-command middleware that adds R2_COPY_DESTINATION_IF_NONE_MATCH. */
+    private const R2_COPY_DESTINATION_MIDDLEWARE = 'vdphphelper.r2_copy_destination_if_none_match';
+
+    /**
+     * Host suffix of Cloudflare R2's S3 API: <account>.r2.cloudflarestorage.com, and the
+     * jurisdiction hosts such as <account>.eu.r2.cloudflarestorage.com.
+     */
+    private const R2_S3_API_HOST_SUFFIX = '.r2.cloudflarestorage.com';
+
     /**
      * Singleton instance of the S3 client.
      *
@@ -157,6 +239,17 @@ class S3Storage
      * @var bool|null
      */
     private static ?bool $usePathStyleEndpoint = null;
+
+    /**
+     * Checksum algorithm copy() asks CopyObject for, as given to setCopyChecksumAlgorithm().
+     *
+     * - 'auto' (the default) -> resolved per call from the sending client's endpoint.
+     * - One of COPY_CHECKSUM_ALGORITHMS, upper-case ('SHA256', 'CRC32' …) -> sent on every copy.
+     * - null -> none is sent.
+     *
+     * @var string|null
+     */
+    private static ?string $copyChecksumAlgorithm = self::COPY_CHECKSUM_AUTO;
 
     /**
      * AWS access key used to authenticate requests to S3.
@@ -233,6 +326,7 @@ class S3Storage
         self::$region = null;
         self::$endpoint = null;
         self::$usePathStyleEndpoint = null;
+        self::$copyChecksumAlgorithm = self::COPY_CHECKSUM_AUTO;
         self::$key = null;
         self::$secret = null;
         self::$noOperation = false;
@@ -265,12 +359,20 @@ class S3Storage
      *   that end up in logs.
      * - A trailing slash is stripped for stable comparison; the path, if any, is preserved
      *   (some gateways expose S3 under a prefix).
+     * - The scheme is stored lower-case ("HTTPS://host" becomes "https://host"): the SDK refuses
+     *   an upper-case scheme as "not a valid URI" on every call. The host is kept as given; its
+     *   case does not matter to DNS.
      * - Discards any cached S3 client, so the new endpoint takes effect on the next
      *   operation. The endpoint is baked into the client at construction; without this
      *   invalidation, a switch would keep addressing the PREVIOUS host — including sending
      *   this deployment's credentials there.
      * - Pairs with setUsePathStyleEndpoint(): by default, setting an endpoint switches the
      *   client to path-style addressing, which MinIO and most S3-compatible servers require.
+     * - A Cloudflare R2 S3 API host (<account>.r2.cloudflarestorage.com, or a jurisdiction
+     *   host such as <account>.eu.r2.cloudflarestorage.com) also makes copy() leave out its
+     *   checksum algorithm, which R2 does not support on CopyObject (see
+     *   setCopyChecksumAlgorithm()), and guard a no-overwrite copy with R2's
+     *   cf-copy-destination-if-none-match header (see copy()).
      *
      * SECURITY: an "http://" endpoint transmits the request — including the Authorization
      * signature — in the clear. That is accepted here on purpose, because a local MinIO on
@@ -329,6 +431,11 @@ class S3Storage
             self::$lastError = "[AWS S3] setEndpoint(): {$hostError}";
             return false;
         }
+
+        // The scheme was only lower-cased to CHECK it above; the SDK refuses "HTTPS://…" as "not
+        // a valid URI" on every call, so store it lower-case. parse_url() took it from the
+        // start of the trimmed value, so it is exactly the first strlen($parts['scheme']) bytes.
+        $endpoint = strtolower($parts['scheme']) . substr($endpoint, strlen($parts['scheme']));
 
         self::$endpoint = rtrim($endpoint, '/');
         self::$client = null;
@@ -438,6 +545,168 @@ class S3Storage
     public static function getUsePathStyleEndpoint(): bool
     {
         return self::$usePathStyleEndpoint ?? (self::$endpoint !== null);
+    }
+
+    /**
+     * Chooses the checksum algorithm copy() asks CopyObject to compute for the new object (the
+     * x-amz-checksum-algorithm header), and so the one move() and rename() use.
+     *
+     * - 'auto' (case-insensitive; the default, and the state after reset()): 'SHA256', as copy()
+     *   has always sent, EXCEPT on a Cloudflare R2 S3 API endpoint, where none is sent: R2's S3
+     *   API compatibility list marks x-amz-checksum-algorithm as not implemented on CopyObject.
+     *   AWS and every other endpoint keep the SHA-256 checksum. getCopyChecksumAlgorithm() states
+     *   exactly which endpoints count as R2.
+     * - null: send none, on any endpoint. Use it for another S3-compatible service with the same
+     *   limitation, or for R2 reached under a host name the automatic rule does not recognise (a
+     *   proxy in front of it). The copy then gets whatever checksum the service gives it by
+     *   default, so find()'s 'check_sum' (the object's SHA-256) may be null for it.
+     * - One of the algorithms S3 defines for CopyObject's ChecksumAlgorithm: CRC32, CRC32C, SHA1,
+     *   SHA256, CRC64NVME, SHA512, MD5, XXHASH64, XXHASH3 or XXHASH128 (any case, surrounding
+     *   whitespace ignored; stored and sent upper-case). It is sent on every copy, R2 included.
+     *   Whether a given service supports it is up to the service: one it refuses makes copy()
+     *   return false.
+     *
+     * Any other value is refused: '', 'none' (use null), 'SHA-256', a name S3 does not define.
+     *
+     * Only the default: a copy() or move() call whose $options carry 'ChecksumAlgorithm' sends
+     * that value instead, from the same list (null there sends none for that call; see copy()).
+     * setMetadata() never sends one. The algorithm is not baked into the client, so the cached
+     * client is kept.
+     *
+     * @param string|null $algorithm 'auto', one of the algorithms above, or null for none.
+     *
+     * @return bool True when set; false for any other value ('' included), with getLastError()
+     *              set and the previous setting kept.
+     */
+    public static function setCopyChecksumAlgorithm(?string $algorithm): bool
+    {
+        if ($algorithm === null) {
+            self::$copyChecksumAlgorithm = null;
+            return true;
+        }
+
+        if (strcasecmp(trim($algorithm), self::COPY_CHECKSUM_AUTO) === 0) {
+            self::$copyChecksumAlgorithm = self::COPY_CHECKSUM_AUTO;
+            return true;
+        }
+
+        $normalised = self::normaliseCopyChecksumAlgorithm($algorithm);
+        if ($normalised === null) {
+            $shown = addcslashes(trim($algorithm), "\0..\37\177");
+            self::$lastError = "[AWS S3] setCopyChecksumAlgorithm(): The checksum algorithm '{$shown}' must be 'auto', null (send none) or one of " . implode(', ', self::COPY_CHECKSUM_ALGORITHMS) . ' (any case).';
+            return false;
+        }
+
+        self::$copyChecksumAlgorithm = $normalised;
+        return true;
+    }
+
+    /**
+     * Returns the RESOLVED checksum algorithm copy() sends under the current configuration.
+     *
+     * An explicit setCopyChecksumAlgorithm() value (an algorithm, or null) is returned as set.
+     * 'auto' resolves to null when the endpoint of the S3 client that sends copy()'s request is
+     * Cloudflare R2's S3 API, and to 'SHA256' otherwise. That endpoint is:
+     * - the setEndpoint() value, when one is set (the SDK uses it as given);
+     * - otherwise the endpoint the AWS SDK configures by itself, with its own precedence, from
+     *   AWS_ENDPOINT_URL_S3, AWS_ENDPOINT_URL, or endpoint_url in the shared AWS config file (in
+     *   the profile, or in its "services" section under s3), unless
+     *   AWS_IGNORE_CONFIGURED_ENDPOINT_URLS or ignore_configured_endpoint_urls turns that off;
+     * - otherwise AWS's region-derived endpoint, which is never R2.
+     *
+     * The endpoint counts as R2's S3 API when its host ends in ".r2.cloudflarestorage.com" (any
+     * case, one trailing FQDN dot allowed): the account host <account>.r2.cloudflarestorage.com
+     * and the jurisdiction hosts such as <account>.eu.r2.cloudflarestorage.com. Not detected: an
+     * R2 bucket's custom domain or r2.dev URL (neither serves the S3 API), a proxy in front of R2
+     * (use setCopyChecksumAlgorithm(null) there), and look-alikes such as
+     * "acct.r2.cloudflarestorage.com.example.com".
+     *
+     * The endpoint is read from the cached client when one exists, i.e. from the client copy()
+     * sends with: an environment variable changed after that client was built only counts once
+     * the client is rebuilt (setEndpoint(), setRegion(), setKey(), reset() …). With no client yet,
+     * the SDK is asked through a client configured like getClient()'s but without credentials,
+     * which is not cached and sends nothing.
+     *
+     * A per-call $options['ChecksumAlgorithm'] is not reflected here.
+     *
+     * @return string|null The upper-case algorithm name, or null when copy() sends none.
+     */
+    public static function getCopyChecksumAlgorithm(): ?string
+    {
+        return self::resolveCopyChecksumAlgorithm(null);
+    }
+
+    /**
+     * getCopyChecksumAlgorithm() for the request $client sends (null: the client copy() would use).
+     *
+     * @return string|null The upper-case algorithm name, or null when none is sent.
+     */
+    private static function resolveCopyChecksumAlgorithm(?S3Client $client): ?string
+    {
+        if (self::$copyChecksumAlgorithm !== self::COPY_CHECKSUM_AUTO) {
+            return self::$copyChecksumAlgorithm;
+        }
+
+        return self::isR2Endpoint($client) ? null : 'SHA256';
+    }
+
+    /**
+     * Matches a checksum algorithm against COPY_CHECKSUM_ALGORITHMS, ignoring case and
+     * surrounding whitespace.
+     *
+     * @param mixed $algorithm The value to match (anything but a string never matches).
+     *
+     * @return string|null The upper-case algorithm name; null when $algorithm names none of them.
+     */
+    private static function normaliseCopyChecksumAlgorithm(mixed $algorithm): ?string
+    {
+        if (!is_string($algorithm)) {
+            return null;
+        }
+
+        $upper = strtoupper(trim($algorithm));
+
+        return in_array($upper, self::COPY_CHECKSUM_ALGORITHMS, true) ? $upper : null;
+    }
+
+    /**
+     * Whether the endpoint of the S3 client that sends the request is Cloudflare R2's S3 API,
+     * under the host rule described in getCopyChecksumAlgorithm().
+     *
+     * The endpoint comes from the client, not from setEndpoint() alone, so one the SDK picked up
+     * by itself (AWS_ENDPOINT_URL_S3, AWS_ENDPOINT_URL, endpoint_url) counts too:
+     * - $client's endpoint (copy() passes the client it is about to send with);
+     * - without $client, the cached client's; with none cached, the setEndpoint() value, which
+     *   getClient() hands the SDK as is;
+     * - with neither, the endpoint of a client configured like getClient()'s but without
+     *   credentials (not cached, sends nothing). If that client cannot be built, the answer is
+     *   false: getClient() fails the same way, so copy() sends nothing at all.
+     *
+     * @param S3Client|null $client The client that sends the request; null for the one copy() would use.
+     *
+     * @return bool True for an R2 S3 API host; false for AWS and any other host.
+     */
+    private static function isR2Endpoint(?S3Client $client): bool
+    {
+        $client ??= self::$client;
+        if ($client !== null) {
+            $endpoint = (string) $client->getEndpoint();
+        } elseif (self::$endpoint !== null) {
+            $endpoint = self::$endpoint;
+        } else {
+            try {
+                $endpoint = (string) (new S3Client(self::clientConfig() + ['credentials' => false]))->getEndpoint();
+            } catch (\Throwable) {
+                return false;
+            }
+        }
+
+        $host = strtolower((string) parse_url($endpoint, PHP_URL_HOST));
+        if (str_ends_with($host, '.')) {
+            $host = substr($host, 0, -1);
+        }
+
+        return str_ends_with($host, self::R2_S3_API_HOST_SUFFIX);
     }
 
     /**
@@ -805,8 +1074,9 @@ class S3Storage
      * - A bucket is NOT required here: the client is not bound to one. Each method resolves
      *   and validates its own bucket through requireBucket(), which is what makes the
      *   documented per-call $bucket override real.
-     * - Addresses the endpoint from setEndpoint() when one is set (AWS's region-derived
-     *   endpoint otherwise), with the addressing style resolved by getUsePathStyleEndpoint().
+     * - Addresses the endpoint from setEndpoint() when one is set (otherwise the one the SDK
+     *   configures by itself — AWS_ENDPOINT_URL_S3, AWS_ENDPOINT_URL, endpoint_url — or AWS's
+     *   region-derived endpoint), with the addressing style resolved by getUsePathStyleEndpoint().
      * - On initialisation error, sets lastError and returns null.
      *
      * @return S3Client|null S3 client, or null in no‑op mode / when unconfigured / on error.
@@ -836,22 +1106,11 @@ class S3Storage
         }
 
         try {
-            $config = [
-                'version' => 'latest',
-                'region'  => self::getRegion(),
-                'credentials' => [
-                    'key'    => $key,
-                    'secret' => $secret,
-                ],
-                // Always explicit: the SDK's own default is virtual-host style, and stating
-                // the resolved value keeps the built client's addressing inspectable.
-                'use_path_style_endpoint' => self::getUsePathStyleEndpoint(),
+            $config = self::clientConfig();
+            $config['credentials'] = [
+                'key'    => $key,
+                'secret' => $secret,
             ];
-
-            $endpoint = self::getEndpoint();
-            if ($endpoint !== null) {
-                $config['endpoint'] = $endpoint;
-            }
 
             self::$client = new S3Client($config);
         } catch (\Throwable $e) {
@@ -860,6 +1119,33 @@ class S3Storage
         }
 
         return self::$client;
+    }
+
+    /**
+     * The S3Client configuration getClient() builds the client with, credentials aside.
+     *
+     * Also used by isR2Endpoint() to learn, without credentials, which endpoint such a client
+     * would get from the SDK.
+     *
+     * @return array The SDK configuration: version, region, the resolved addressing style and,
+     *               when one is set, the setEndpoint() value.
+     */
+    private static function clientConfig(): array
+    {
+        $config = [
+            'version' => 'latest',
+            'region'  => self::getRegion(),
+            // Always explicit: the SDK's own default is virtual-host style, and stating
+            // the resolved value keeps the built client's addressing inspectable.
+            'use_path_style_endpoint' => self::getUsePathStyleEndpoint(),
+        ];
+
+        $endpoint = self::getEndpoint();
+        if ($endpoint !== null) {
+            $config['endpoint'] = $endpoint;
+        }
+
+        return $config;
     }
 
     /**
@@ -1170,6 +1456,25 @@ class S3Storage
      *
      * Behaviour:
      * - If $overwrite = false and the destination already exists, aborts and returns false.
+     *   The request carries a condition on the destination for that:
+     *   - AWS and any endpoint other than R2: the standard If-None-Match: *.
+     *   - A Cloudflare R2 S3 API endpoint (the rule in getCopyChecksumAlgorithm()): R2's own
+     *     cf-copy-destination-if-none-match: * INSTEAD, because R2's S3 API compatibility list
+     *     does not list If-None-Match for CopyObject.
+     *   The service answers 412 when the destination exists: copy() returns false and
+     *   getLastError() says it "already exists and overwrite is disabled". Any other refusal,
+     *   including a 409 ConditionalRequestConflict from a concurrent write, also returns false,
+     *   with the service's message. With $overwrite = true neither header is sent.
+     *   On R2, keep in mind:
+     *   - cf-copy-destination-if-none-match is a Cloudflare extension, in beta
+     *     (https://developers.cloudflare.com/r2/api/s3/extensions/).
+     *   - Cloudflare says it is NOT atomic with the source conditions (x-amz-copy-source-if-…):
+     *     the source is selected and the destination condition checked at different moments.
+     *   - If R2 ignored it, a no-overwrite copy would replace the destination, and move() would
+     *     then delete the source. Verify it once against a throwaway R2 bucket: (1) put
+     *     "dst.txt" with the body "old" and "src.txt" with "new"; (2) copy('src.txt', 'dst.txt')
+     *     with $overwrite = false must return false and leave "dst.txt" reading "old";
+     *     (3) copy('src.txt', 'dst.txt', true) must succeed.
      * - Preserves metadata by default (MetadataDirective = COPY). If $preserveMetadata = false,
      *   uses REPLACE and you may pass new metadata via $options['Metadata'].
      * - In no‑op, returns true.
@@ -1184,6 +1489,12 @@ class S3Storage
      *   (while its HeadObject used it intact), so "/a.pdf" was copied from "a.pdf".
      * - One CopyObject request: S3 refuses a source larger than 5 GiB this way (InvalidRequest),
      *   and this method returns false for it.
+     * - Asks for the checksum algorithm getCopyChecksumAlgorithm() resolves: 'SHA256' by default,
+     *   NONE on a Cloudflare R2 S3 API endpoint (R2 does not support x-amz-checksum-algorithm on
+     *   CopyObject). setCopyChecksumAlgorithm() changes the default; $options['ChecksumAlgorithm']
+     *   overrides it for one call: null sends none, and otherwise it must be one of the
+     *   algorithms setCopyChecksumAlgorithm() accepts (any case, sent upper-case; 'auto' is not
+     *   one). Any other value, '' included, is REJECTED: false, nothing copied, no AWS request.
      *
      * @param string $fromKey          Source key (exact).
      * @param string $toKey            Destination key (exact).
@@ -1192,11 +1503,14 @@ class S3Storage
      * @param array  $options          ADDITIONAL copyObject options (ACL, StorageClass, Metadata,
      *                                 Tagging, ContentType, ChecksumAlgorithm …). Must not contain
      *                                 Bucket, Key, CopySource, MetadataDirective or IfNoneMatch
-     *                                 (case-insensitive) — see above.
+     *                                 (case-insensitive) — see above. ChecksumAlgorithm (null for
+     *                                 none, else an algorithm S3 defines) replaces
+     *                                 getCopyChecksumAlgorithm() for this call.
      * @param string $fromBucket       Source bucket (optional; uses the default bucket if empty).
      * @param string $toBucket         Destination bucket (optional; uses the default bucket if empty).
      *
-     * @return bool True on success/no‑op; false on error (use getLastError()).
+     * @return bool True on success/no‑op; false on error, on a rejected $options value, and when
+     *              $overwrite is false and the destination exists (use getLastError()).
      */
     public static function copy(
         string $fromKey,
@@ -1229,6 +1543,27 @@ class S3Storage
             return false;
         }
 
+        // Decided from the client about to send, so an R2 endpoint the SDK configured by itself
+        // (AWS_ENDPOINT_URL_S3 …) counts as much as one from setEndpoint().
+        $onR2 = self::isR2Endpoint($client);
+
+        // 'SHA256' unless the endpoint is R2 or setCopyChecksumAlgorithm() said otherwise.
+        // $options['ChecksumAlgorithm'] replaces it for this call: null means none (the key is
+        // left out rather than relying on the SDK skipping a null header), anything else must be
+        // an algorithm S3 defines. Checked here, before any request: the SDK checks nothing, and
+        // would send '' as an empty header and 'crc32' lower-case.
+        $checksumAlgorithm = self::resolveCopyChecksumAlgorithm($client);
+        if (array_key_exists('ChecksumAlgorithm', $options)) {
+            $given = $options['ChecksumAlgorithm'];
+            $checksumAlgorithm = $given === null ? null : self::normaliseCopyChecksumAlgorithm($given);
+            if ($given !== null && $checksumAlgorithm === null) {
+                $shown = is_string($given) ? "'" . addcslashes($given, "\0..\37\177") . "'" : get_debug_type($given);
+                self::$lastError = "[AWS S3] copy(): \$options['ChecksumAlgorithm'] (given: {$shown}) must be null (send none for this call) or one of " . implode(', ', self::COPY_CHECKSUM_ALGORITHMS) . " (any case); leave it out to use getCopyChecksumAlgorithm(). Nothing was copied.";
+                return false;
+            }
+            unset($options['ChecksumAlgorithm']);
+        }
+
         try {
             $head = self::getHead($fromKey, $fromBucket);
 
@@ -1236,26 +1571,45 @@ class S3Storage
             // S3 splits it at the FIRST slash, so "bucket//a.pdf" names the key "/a.pdf". (A
             // ChecksumSHA256 copied from the HEAD used to be added here too; CopyObject has no
             // such parameter, so the SDK silently dropped it and it verified nothing.)
-            $args = array_merge([
+            $args = [
                 'Bucket'           => $toBucket,
                 'Key'              => $toKey,
                 'CopySource'       => $fromBucket . '/' . str_replace('%2F', '/', rawurlencode($fromKey)),
                 'MetadataDirective' => $preserveMetadata ? 'COPY' : 'REPLACE',
-                'ChecksumAlgorithm' => 'SHA256',
-            ], $options);
+            ];
+            if ($checksumAlgorithm !== null) {
+                $args['ChecksumAlgorithm'] = $checksumAlgorithm;
+            }
+            $args = array_merge($args, $options);
             if (!empty($head['ContentType']) && empty($args['ContentType'])) {
                 $args['ContentType'] = $head['ContentType'];
             }
 
-            if (!$overwrite) {
+            // The no-overwrite condition on the destination: the standard If-None-Match, or on R2
+            // its own cf-copy-destination-if-none-match INSTEAD (see the docblock). The SDK drops
+            // a parameter its model does not define, so R2's header is added to the request by a
+            // middleware on THIS command's handler list: getCommand() gives every command its own
+            // copy of the client's list, so it reaches no other command and no later call.
+            if (!$overwrite && !$onR2) {
                 $args['IfNoneMatch'] = '*';
             }
+            $command = $client->getCommand('CopyObject', $args);
+            if (!$overwrite && $onR2) {
+                $command->getHandlerList()->appendBuild(
+                    \Aws\Middleware::mapRequest(
+                        static fn (\Psr\Http\Message\RequestInterface $request): \Psr\Http\Message\RequestInterface
+                            => $request->withHeader(self::R2_COPY_DESTINATION_IF_NONE_MATCH, '*')
+                    ),
+                    self::R2_COPY_DESTINATION_MIDDLEWARE
+                );
+            }
 
-            $client->copyObject($args);
+            $client->execute($command);
             return true;
         } catch (AwsException $e) {
             if ($e->getStatusCode() === 412) {
-                // IfNoneMatch='*' made S3 refuse: the destination exists and $overwrite is false.
+                // The destination condition (If-None-Match, or cf-copy-destination-if-none-match
+                // on R2) made the service refuse: the destination exists and $overwrite is false.
                 // NOTHING was copied, so this must report failure — move()/rename() call copy() and
                 // delete the source only when it returns true. Returning true here destroyed the
                 // source object on every blocked overwrite.
@@ -1434,12 +1788,21 @@ class S3Storage
      *   S3 — after which the "source" delete removed the only copy there was.
      *
      * With $overwrite = false, an existing destination makes copy() return false, so the
-     * source is NOT deleted and nothing is lost.
+     * source is NOT deleted and nothing is lost. That rests on the destination condition copy()
+     * sends: the standard If-None-Match: * on AWS and any endpoint other than R2, and on a
+     * Cloudflare R2 S3 API endpoint R2's own cf-copy-destination-if-none-match: * instead (R2
+     * answers 412, mapped like S3's). On R2 that header is a Cloudflare extension in beta, and
+     * Cloudflare says it is not atomic with the source conditions; if R2 ignored it, this
+     * method would overwrite the destination and then delete the source. Verify it once against
+     * a throwaway R2 bucket with the procedure in copy()'s docblock.
      *
      * $options is forwarded to copy() untouched, so copy()'s reserved-key rule applies here
      * too: Bucket, Key, CopySource, MetadataDirective and IfNoneMatch are rejected. The
      * rejection happens inside copy(), i.e. before anything is copied or deleted, and
-     * getLastError() names copy().
+     * getLastError() names copy(). copy()'s checksum rule applies as well: 'SHA256' by default,
+     * none on a Cloudflare R2 S3 API endpoint (see setCopyChecksumAlgorithm()), and an
+     * $options['ChecksumAlgorithm'] that is neither null nor an algorithm S3 defines is rejected
+     * the same way, before any request.
      *
      * @param string $fromKey          Source key (exact; must have an extension).
      * @param string $toKey            Destination key (exact).
@@ -1503,6 +1866,9 @@ class S3Storage
      * always preserved; pass through move() directly if you need REPLACE.
      *
      * Preconditions inherited from move()/delete(): $fromKey MUST end with a file extension.
+     * The copy asks for the checksum algorithm getCopyChecksumAlgorithm() resolves (none on a
+     * Cloudflare R2 S3 API endpoint), and with $overwrite = false guards the destination as
+     * copy() does (If-None-Match, or cf-copy-destination-if-none-match on R2; see move()).
      *
      * @param string $fromKey   Current key (must have an extension).
      * @param string $toKey     New key.
@@ -1966,6 +2332,865 @@ class S3Storage
 
         // On error find() already populates lastError; here we normalise to bool
         return $result !== null && $result !== false;
+    }
+
+    // ---------------------------------------------------------------------
+    // Presigned URLs
+    // ---------------------------------------------------------------------
+
+    /**
+     * A presigned GET URL: whoever holds it may download the object until it expires, with no
+     * credentials of their own. Built locally (SigV4 query signing, the SDK's
+     * createPresignedRequest()); nothing is sent to S3, and the object is not checked to exist.
+     *
+     * - The URL is signed for the "host" header only, so any client can use it. It carries
+     *   X-Amz-Algorithm, X-Amz-Credential (the access key id and the scope), X-Amz-Date,
+     *   X-Amz-Expires, X-Amz-SignedHeaders and X-Amz-Signature; changing any part of it — key,
+     *   bucket, expiry, a response-* parameter — makes S3 answer 403.
+     * - $options adds GetObject parameters that are signed into the URL: ResponseContentType,
+     *   ResponseContentDisposition ('attachment; filename="report.pdf"'), ResponseCacheControl,
+     *   VersionId … They may not carry Bucket or Key (see requireNoReservedOptions()).
+     * - Works with an S3-compatible endpoint (setEndpoint()), e.g. Cloudflare R2 with region
+     *   "auto". On R2, presigned URLs work only on the S3 API host
+     *   (<account>.r2.cloudflarestorage.com), not on a custom domain of the bucket.
+     * - Anyone who obtains the URL can use it until it expires (logs, browser history, a shared
+     *   link): keep the expiry short.
+     *
+     * Return conventions: '' in no‑op mode; false on error (missing configuration, an invalid
+     * bucket, an empty key, a reserved option, an expiry outside 1..604800) with getLastError().
+     *
+     * @param string $key              Object key, verbatim; must not be ''.
+     * @param int    $expiresInSeconds Lifetime of the URL: 1 to 604800 (7 days, the SigV4 maximum).
+     * @param array  $options          ADDITIONAL GetObject parameters (see above).
+     * @param string $bucket           Bucket name (optional; uses the class default bucket if empty).
+     *
+     * @return string|false The URL; '' in no‑op mode; false on error.
+     */
+    public static function presignedGetUrl(string $key, int $expiresInSeconds = 900, array $options = [], string $bucket = ''): string|false
+    {
+        $client = self::getClient();
+        if (self::isNoOperation()) {
+            return '';
+        } elseif ($client === null) {
+            return false;
+        }
+
+        $bucket = self::requireBucket('presignedGetUrl', $bucket);
+        if ($bucket === false
+            || !self::requireNoReservedOptions('presignedGetUrl', $options, self::PRESIGN_GET_RESERVED_OPTIONS)
+            || !self::requireObjectKey('presignedGetUrl', $key, $bucket)
+            || !self::requirePresignExpiry('presignedGetUrl', $expiresInSeconds)
+        ) {
+            return false;
+        }
+
+        try {
+            $request = self::presign($client, 'GetObject', array_merge(['Bucket' => $bucket, 'Key' => $key], $options), $expiresInSeconds, false);
+
+            return (string) $request->getUri();
+        } catch (AwsException $e) {
+            self::$lastError = "[AWS S3] presignedGetUrl(): Error presigning '{$key}' in bucket '{$bucket}': " . $e->getAwsErrorMessage();
+            return false;
+        } catch (\Throwable $e) {
+            self::$lastError = "[AWS S3] presignedGetUrl(): Unexpected error presigning '{$key}' in bucket '{$bucket}': " . $e->getMessage();
+            return false;
+        }
+    }
+
+    /**
+     * A presigned PUT: whoever holds it may upload ONE object to $key (replacing any object
+     * there) until it expires — the usual way to let a browser upload straight to the bucket.
+     * Built locally; nothing is sent to S3.
+     *
+     * WHAT IS BOUND INTO THE SIGNATURE, and what the client must therefore send exactly:
+     * - $contentType, when given, is a SIGNED HEADER: the upload must carry exactly that
+     *   Content-Type, or S3 (and R2) answers 403 SignatureDoesNotMatch. This is what keeps a
+     *   client from storing "text/html" in a slot meant for an image, to be served back from
+     *   the bucket's domain. (Recent AWS SDKs leave Content-Type out of presigned signatures on
+     *   purpose; this method signs it anyway when you ask for it.) Without $contentType the
+     *   client chooses the Content-Type — and S3 stores whatever it sends.
+     * - $metadata becomes x-amz-meta-* entries, signed both as query parameters and as headers.
+     * - The returned 'headers' list everything the client must send besides Host: send them
+     *   verbatim (a browser's fetch() adds "; charset=UTF-8" to a text/* string body — send a
+     *   Blob). For a browser upload, the bucket's CORS rules must allow the PUT method and these
+     *   headers.
+     *
+     * WHAT IS NOT BOUND: the SIZE. A presigned PUT cannot cap the upload (Content-Length is not
+     * signable); S3 accepts up to 5 GiB. Check the object afterwards (find()) and delete what is
+     * too large, or use a multipart upload, whose parts you hand out one by one.
+     *
+     * Like upload(), the key must end with an extension. $options adds PutObject parameters
+     * (ContentDisposition, StorageClass, Tagging, ACL …); whatever the SDK signs as a header shows
+     * up in 'headers'. Parameters SigV4 cannot sign (CacheControl, ContentLength, IfNoneMatch)
+     * are dropped by the SDK and NOT enforced. Bucket, Key, ContentType, Metadata, Body and
+     * SourceFile are rejected (they are this method's own arguments or meaningless here).
+     *
+     * On Cloudflare R2 (region "auto", setEndpoint()): presigned PUT works on the S3 API host
+     * only, and R2 has no presigned POST (HTML form) uploads, which is why this is a PUT.
+     *
+     * Return conventions: [] in no‑op mode; false on error, with getLastError(): missing
+     * configuration, an invalid bucket, a key without an extension, a reserved option, an
+     * expiry outside 1..604800, a malformed $contentType or $metadata (see setMetadata() for the
+     * metadata rules).
+     *
+     * @param string      $key              Object key (must have an extension).
+     * @param int         $expiresInSeconds Lifetime of the URL: 1 to 604800.
+     * @param string|null $contentType      The Content-Type the upload must carry ("image/png"),
+     *                                      or NULL to leave it to the client.
+     * @param array       $metadata         User metadata (key => value) the object will carry.
+     * @param array       $options          ADDITIONAL PutObject parameters (see above).
+     * @param string      $bucket           Bucket name (optional; uses the class default bucket if empty).
+     *
+     * @return array{url: string, method: string, headers: array<string, string>}|array{}|false
+     *         'url' to PUT to, 'method' ("PUT"), and the 'headers' the request must carry; [] in
+     *         no‑op mode; false on error.
+     */
+    public static function presignedPutRequest(
+        string $key,
+        int $expiresInSeconds = 900,
+        ?string $contentType = null,
+        array $metadata = [],
+        array $options = [],
+        string $bucket = ''
+    ): array|false {
+        $client = self::getClient();
+        if (self::isNoOperation()) {
+            return [];
+        } elseif ($client === null) {
+            return false;
+        }
+
+        $bucket = self::requireBucket('presignedPutRequest', $bucket);
+        if ($bucket === false
+            || !self::requireNoReservedOptions('presignedPutRequest', $options, self::PRESIGN_PUT_RESERVED_OPTIONS)
+            || !self::requirePresignExpiry('presignedPutRequest', $expiresInSeconds)
+        ) {
+            return false;
+        }
+
+        if (!self::hasExtension($key)) {
+            self::$lastError = "[AWS S3] presignedPutRequest(): The key '{$key}' in bucket '{$bucket}' must end with an extension.";
+            return false;
+        }
+
+        if ($contentType !== null && !self::isMediaType($contentType)) {
+            self::$lastError = "[AWS S3] presignedPutRequest(): The content type '" . addcslashes($contentType, "\0..\37\177") . "' is not a media type (expected e.g. 'image/png').";
+            return false;
+        }
+
+        $metadata = self::normaliseUserMetadata('presignedPutRequest', $metadata);
+        if ($metadata === false) {
+            return false;
+        }
+
+        try {
+            $args = array_merge(['Bucket' => $bucket, 'Key' => $key], $options);
+            if ($contentType !== null) {
+                $args['ContentType'] = $contentType;
+            }
+            if ($metadata !== []) {
+                $args['Metadata'] = $metadata;
+            }
+
+            $request = self::presign($client, 'PutObject', $args, $expiresInSeconds, $contentType !== null);
+
+            $headers = [];
+            foreach ($request->getHeaders() as $name => $values) {
+                if (strcasecmp((string) $name, 'Host') !== 0) {
+                    $headers[(string) $name] = implode(', ', $values);
+                }
+            }
+
+            return ['url' => (string) $request->getUri(), 'method' => $request->getMethod(), 'headers' => $headers];
+        } catch (AwsException $e) {
+            self::$lastError = "[AWS S3] presignedPutRequest(): Error presigning '{$key}' in bucket '{$bucket}': " . $e->getAwsErrorMessage();
+            return false;
+        } catch (\Throwable $e) {
+            self::$lastError = "[AWS S3] presignedPutRequest(): Unexpected error presigning '{$key}' in bucket '{$bucket}': " . $e->getMessage();
+            return false;
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Multipart uploads, with the parts uploaded by the client
+    // ---------------------------------------------------------------------
+
+    /**
+     * Starts a multipart upload and returns its UploadId. The flow, for a client that uploads the
+     * parts itself (a browser sending a large video straight to the bucket):
+     *
+     *     $uploadId = S3Storage::createMultipartUpload('videos/v1.mp4', ['ContentType' => 'video/mp4']);
+     *     // for each part 1..N:  $url = S3Storage::presignedUploadPartUrl('videos/v1.mp4', $uploadId, $n);
+     *     //   the client PUTs the bytes of part N to $url and keeps the ETag response header
+     *     // resuming:            S3Storage::listUploadedParts('videos/v1.mp4', $uploadId)
+     *     S3Storage::completeMultipartUpload('videos/v1.mp4', $uploadId, $partsFromTheClient);
+     *     // or give up:         S3Storage::abortMultipartUpload('videos/v1.mp4', $uploadId);
+     *
+     * The object's Content-Type, metadata, storage class … are fixed HERE, by the server, through
+     * $options (CreateMultipartUpload parameters: ContentType, Metadata, ContentDisposition,
+     * StorageClass …): a part carries only bytes, so the client cannot change them.
+     *
+     * Limits (S3): 1 to 10,000 parts, each from 5 MiB to 5 GiB except the last, which may be
+     * smaller. Cloudflare R2 has the same limits and ALSO requires every part except the last to
+     * be the SAME size. Parts left behind by an upload that is never completed or aborted are
+     * stored (and billed) until removed: give the bucket a lifecycle rule that aborts incomplete
+     * multipart uploads (R2 aborts them after 7 days by default).
+     *
+     * Like upload(), the key must end with an extension. $options may not carry Bucket or Key.
+     * Do not set a ChecksumAlgorithm in $options unless the client sends that checksum with
+     * every part: S3 then refuses parts without it.
+     *
+     * @param string $key     Object key (must have an extension).
+     * @param array  $options ADDITIONAL CreateMultipartUpload parameters (see above).
+     * @param string $bucket  Bucket name (optional; uses the class default bucket if empty).
+     *
+     * @return string|false The UploadId; '' in no‑op mode; false on error (getLastError()).
+     */
+    public static function createMultipartUpload(string $key, array $options = [], string $bucket = ''): string|false
+    {
+        $client = self::getClient();
+        if (self::isNoOperation()) {
+            return '';
+        } elseif ($client === null) {
+            return false;
+        }
+
+        $bucket = self::requireBucket('createMultipartUpload', $bucket);
+        if ($bucket === false || !self::requireNoReservedOptions('createMultipartUpload', $options, self::MULTIPART_CREATE_RESERVED_OPTIONS)) {
+            return false;
+        }
+
+        if (!self::hasExtension($key)) {
+            self::$lastError = "[AWS S3] createMultipartUpload(): The key '{$key}' in bucket '{$bucket}' must end with an extension.";
+            return false;
+        }
+
+        try {
+            $result = $client->createMultipartUpload(array_merge(['Bucket' => $bucket, 'Key' => $key], $options));
+            $uploadId = $result['UploadId'] ?? null;
+            if (!is_string($uploadId) || $uploadId === '') {
+                self::$lastError = "[AWS S3] createMultipartUpload(): The server started no upload for '{$key}' in bucket '{$bucket}' (no UploadId in the response).";
+                return false;
+            }
+
+            return $uploadId;
+        } catch (AwsException $e) {
+            self::$lastError = "[AWS S3] createMultipartUpload(): Error starting the upload of '{$key}' to bucket '{$bucket}': " . $e->getAwsErrorMessage();
+            return false;
+        } catch (\Throwable $e) {
+            self::$lastError = "[AWS S3] createMultipartUpload(): Unexpected error starting the upload of '{$key}' to bucket '{$bucket}': " . $e->getMessage();
+            return false;
+        }
+    }
+
+    /**
+     * A presigned UploadPart URL: whoever holds it may PUT the bytes of part $partNumber of the
+     * upload, until it expires. Built locally; nothing is sent to S3. The response to that PUT
+     * carries the part's ETag header, which completeMultipartUpload() needs: for a browser, the
+     * bucket's CORS rules must EXPOSE the ETag header, or the page cannot read it.
+     *
+     * Uploading a part number again replaces that part. The URL is signed for "host" only.
+     *
+     * @param string $key              Object key the upload was created for.
+     * @param string $uploadId         The UploadId from createMultipartUpload(); must not be '' and
+     *                                 must not contain control characters.
+     * @param int    $partNumber       1 to 10000.
+     * @param int    $expiresInSeconds Lifetime of the URL: 1 to 604800.
+     * @param string $bucket           Bucket name (optional; uses the class default bucket if empty).
+     *
+     * @return string|false The URL; '' in no‑op mode; false on error (getLastError()).
+     */
+    public static function presignedUploadPartUrl(
+        string $key,
+        string $uploadId,
+        int $partNumber,
+        int $expiresInSeconds = 900,
+        string $bucket = ''
+    ): string|false {
+        $client = self::getClient();
+        if (self::isNoOperation()) {
+            return '';
+        } elseif ($client === null) {
+            return false;
+        }
+
+        $bucket = self::requireBucket('presignedUploadPartUrl', $bucket);
+        if ($bucket === false
+            || !self::requireObjectKey('presignedUploadPartUrl', $key, $bucket)
+            || !self::requireUploadId('presignedUploadPartUrl', $uploadId)
+            || !self::requirePresignExpiry('presignedUploadPartUrl', $expiresInSeconds)
+        ) {
+            return false;
+        }
+
+        if ($partNumber < 1 || $partNumber > self::MAX_PART_NUMBER) {
+            self::$lastError = "[AWS S3] presignedUploadPartUrl(): The part number must be from 1 to " . self::MAX_PART_NUMBER . ", got {$partNumber}.";
+            return false;
+        }
+
+        try {
+            $request = self::presign($client, 'UploadPart', [
+                'Bucket'     => $bucket,
+                'Key'        => $key,
+                'UploadId'   => $uploadId,
+                'PartNumber' => $partNumber,
+            ], $expiresInSeconds, false);
+
+            return (string) $request->getUri();
+        } catch (AwsException $e) {
+            self::$lastError = "[AWS S3] presignedUploadPartUrl(): Error presigning part {$partNumber} of '{$key}' in bucket '{$bucket}': " . $e->getAwsErrorMessage();
+            return false;
+        } catch (\Throwable $e) {
+            self::$lastError = "[AWS S3] presignedUploadPartUrl(): Unexpected error presigning part {$partNumber} of '{$key}' in bucket '{$bucket}': " . $e->getMessage();
+            return false;
+        }
+    }
+
+    /**
+     * The parts of a multipart upload that S3 already holds, to resume an interrupted upload:
+     * upload the missing part numbers, then complete with the whole list. Follows the listing
+     * page by page (S3 returns at most 1000 parts per page).
+     *
+     * Each item has S3's own names, so the list can go straight to completeMultipartUpload():
+     * 'PartNumber' (int), 'ETag' (string, quoted as S3 returns it), 'Size' (int, bytes) and
+     * 'LastModified' ('Y-m-d H:i:s', UTC, or '' when S3 gives none). Sorted by part number.
+     *
+     * @param string $key      Object key the upload was created for.
+     * @param string $uploadId The UploadId from createMultipartUpload().
+     * @param string $bucket   Bucket name (optional; uses the class default bucket if empty).
+     *
+     * @return array|false The parts ([] when none yet; [] in no‑op mode); false on error, including
+     *                     an UploadId that S3 does not know (NoSuchUpload: never created, already
+     *                     completed or aborted) and a truncated listing that cannot be continued.
+     */
+    public static function listUploadedParts(string $key, string $uploadId, string $bucket = ''): array|false
+    {
+        $client = self::getClient();
+        if (self::isNoOperation()) {
+            return [];
+        } elseif ($client === null) {
+            return false;
+        }
+
+        $bucket = self::requireBucket('listUploadedParts', $bucket);
+        if ($bucket === false
+            || !self::requireObjectKey('listUploadedParts', $key, $bucket)
+            || !self::requireUploadId('listUploadedParts', $uploadId)
+        ) {
+            return false;
+        }
+
+        try {
+            $parts = [];
+            $marker = null;
+            do {
+                $args = ['Bucket' => $bucket, 'Key' => $key, 'UploadId' => $uploadId];
+                if ($marker !== null) {
+                    $args['PartNumberMarker'] = $marker;
+                }
+                $page = $client->listParts($args);
+
+                foreach ($page['Parts'] ?? [] as $part) {
+                    $modified = $part['LastModified'] ?? null;
+                    $number = (int) ($part['PartNumber'] ?? 0);
+                    $parts[$number] = [
+                        'PartNumber'   => $number,
+                        'ETag'         => (string) ($part['ETag'] ?? ''),
+                        'Size'         => (int) ($part['Size'] ?? 0),
+                        'LastModified' => $modified instanceof \DateTimeInterface
+                            ? (new \DateTimeImmutable('@' . $modified->getTimestamp()))->format('Y-m-d H:i:s')
+                            : (string) ($modified ?? ''),
+                    ];
+                }
+
+                $previous = $marker;
+                $marker = null;
+                if (!empty($page['IsTruncated'])) {
+                    $next = $page['NextPartNumberMarker'] ?? null;
+                    // A marker that does not move forward would loop for ever.
+                    if (empty($next) || ($previous !== null && (int) $next <= (int) $previous)) {
+                        self::$lastError = "[AWS S3] listUploadedParts(): The part listing of '{$key}' in bucket '{$bucket}' is truncated but cannot be continued; refusing to return a partial list as complete.";
+                        return false;
+                    }
+                    $marker = (int) $next;
+                }
+            } while ($marker !== null);
+
+            ksort($parts);
+
+            return array_values($parts);
+        } catch (AwsException $e) {
+            self::$lastError = "[AWS S3] listUploadedParts(): Error listing the parts of '{$key}' in bucket '{$bucket}': " . $e->getAwsErrorMessage();
+            return false;
+        } catch (\Throwable $e) {
+            self::$lastError = "[AWS S3] listUploadedParts(): Unexpected error listing the parts of '{$key}' in bucket '{$bucket}': " . $e->getMessage();
+            return false;
+        }
+    }
+
+    /**
+     * Completes a multipart upload: S3 joins the parts, in part-number order, into the object.
+     *
+     * $parts usually comes from the CLIENT (the ETags it collected), so it is validated here and a
+     * malformed list returns false — no exception, and nothing is sent: it must be a non-empty
+     * list of at most 10,000 entries, each an array with 'PartNumber' (an int, or a string of
+     * digits, from 1 to 10000) and 'ETag' (a non-empty string of printable ASCII, quoted or not);
+     * other keys are ignored, so listUploadedParts()'s items work as they are. A part number given
+     * twice is refused. The entries are sent sorted by part number, which S3 requires. That covers
+     * the CONTENT of the list (and S3's refusals below), not an argument of the wrong type: $parts
+     * is an array parameter, so a decoded body whose "parts" is a string or null raises PHP's
+     * \TypeError. Check is_array() on what the client sent before passing it.
+     *
+     * S3 refuses (and this returns false) a part that was never uploaded, an ETag that does not
+     * match, and a part smaller than 5 MiB that is not the last. Until it succeeds, the parts stay
+     * stored; abortMultipartUpload() removes them.
+     *
+     * @param string $key      Object key the upload was created for.
+     * @param string $uploadId The UploadId from createMultipartUpload().
+     * @param array  $parts    The parts, as described above.
+     * @param string $bucket   Bucket name (optional; uses the class default bucket if empty).
+     *
+     * @throws \TypeError When an argument is not of its declared type ($parts not an array).
+     * @return bool True on success or no‑op; false on error (getLastError()).
+     */
+    public static function completeMultipartUpload(string $key, string $uploadId, array $parts, string $bucket = ''): bool
+    {
+        $client = self::getClient();
+        if (self::isNoOperation()) {
+            return true;
+        } elseif ($client === null) {
+            return false;
+        }
+
+        $bucket = self::requireBucket('completeMultipartUpload', $bucket);
+        if ($bucket === false
+            || !self::requireObjectKey('completeMultipartUpload', $key, $bucket)
+            || !self::requireUploadId('completeMultipartUpload', $uploadId)
+        ) {
+            return false;
+        }
+
+        $sorted = self::normaliseCompletedParts($parts);
+        if (is_string($sorted)) {
+            self::$lastError = "[AWS S3] completeMultipartUpload(): {$sorted} Nothing was sent.";
+            return false;
+        }
+
+        try {
+            $client->completeMultipartUpload([
+                'Bucket'          => $bucket,
+                'Key'             => $key,
+                'UploadId'        => $uploadId,
+                'MultipartUpload' => ['Parts' => $sorted],
+            ]);
+
+            return true;
+        } catch (AwsException $e) {
+            self::$lastError = "[AWS S3] completeMultipartUpload(): Error completing the upload of '{$key}' to bucket '{$bucket}': " . $e->getAwsErrorMessage();
+            return false;
+        } catch (\Throwable $e) {
+            self::$lastError = "[AWS S3] completeMultipartUpload(): Unexpected error completing the upload of '{$key}' to bucket '{$bucket}': " . $e->getMessage();
+            return false;
+        }
+    }
+
+    /**
+     * Aborts a multipart upload: S3 deletes the parts uploaded so far, and a part still being
+     * uploaded may complete after this (abort again once it has, if you must be sure).
+     *
+     * An UploadId S3 does not know (NoSuchUpload — never created, already completed or already
+     * aborted) returns TRUE: either way no upload is pending under it. getLastError() then says so.
+     *
+     * @param string $key      Object key the upload was created for.
+     * @param string $uploadId The UploadId from createMultipartUpload().
+     * @param string $bucket   Bucket name (optional; uses the class default bucket if empty).
+     *
+     * @return bool True when the upload is no longer pending, or in no‑op; false on error.
+     */
+    public static function abortMultipartUpload(string $key, string $uploadId, string $bucket = ''): bool
+    {
+        $client = self::getClient();
+        if (self::isNoOperation()) {
+            return true;
+        } elseif ($client === null) {
+            return false;
+        }
+
+        $bucket = self::requireBucket('abortMultipartUpload', $bucket);
+        if ($bucket === false
+            || !self::requireObjectKey('abortMultipartUpload', $key, $bucket)
+            || !self::requireUploadId('abortMultipartUpload', $uploadId)
+        ) {
+            return false;
+        }
+
+        try {
+            $client->abortMultipartUpload(['Bucket' => $bucket, 'Key' => $key, 'UploadId' => $uploadId]);
+
+            return true;
+        } catch (AwsException $e) {
+            if ($e->getStatusCode() === 404 || $e->getAwsErrorCode() === 'NoSuchUpload') {
+                self::$lastError = "[AWS S3] abortMultipartUpload(): No such upload for '{$key}' in bucket '{$bucket}' (already completed or aborted); nothing is pending under it.";
+                return true;
+            }
+            self::$lastError = "[AWS S3] abortMultipartUpload(): Error aborting the upload of '{$key}' to bucket '{$bucket}': " . $e->getAwsErrorMessage();
+            return false;
+        } catch (\Throwable $e) {
+            self::$lastError = "[AWS S3] abortMultipartUpload(): Unexpected error aborting the upload of '{$key}' to bucket '{$bucket}': " . $e->getMessage();
+            return false;
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // User metadata
+    // ---------------------------------------------------------------------
+
+    /**
+     * The user metadata of an object (what was stored as x-amz-meta-* headers), read with one
+     * HeadObject. Keys come back lowercase and without the "x-amz-meta-" prefix, as S3 returns
+     * them: ['owner' => '42']. A value S3 stored from non-ASCII text comes back RFC 2047-encoded
+     * ("=?UTF-8?B?...?="); setMetadata() refuses non-ASCII values for that reason.
+     *
+     * @param string $key    Object key.
+     * @param string $bucket Bucket name (optional; uses the class default bucket if empty).
+     *
+     * @return array|null|false The metadata ([] when there is none; [] in no‑op mode); null when
+     *                          the object does not exist; false on error (getLastError()).
+     */
+    public static function getMetadata(string $key, string $bucket = ''): array|null|false
+    {
+        $client = self::getClient();
+        if (self::isNoOperation()) {
+            return [];
+        } elseif ($client === null) {
+            return false;
+        }
+
+        $bucket = self::requireBucket('getMetadata', $bucket);
+        if ($bucket === false || !self::requireObjectKey('getMetadata', $key, $bucket)) {
+            return false;
+        }
+
+        try {
+            $head = self::getHead($key, $bucket);
+            $metadata = [];
+            foreach ((array) ($head['Metadata'] ?? []) as $name => $value) {
+                $metadata[strtolower((string) $name)] = (string) $value;
+            }
+
+            return $metadata;
+        } catch (AwsException $e) {
+            if ($e->getStatusCode() === 404) {
+                return null;
+            }
+            self::$lastError = "[AWS S3] getMetadata(): Error reading the metadata of '{$key}' in bucket '{$bucket}': " . $e->getAwsErrorMessage();
+            return false;
+        } catch (\Throwable $e) {
+            self::$lastError = "[AWS S3] getMetadata(): Unexpected error reading the metadata of '{$key}' in bucket '{$bucket}': " . $e->getMessage();
+            return false;
+        }
+    }
+
+    /**
+     * REPLACES the user metadata of an object with $metadata ([] removes it all). S3 cannot edit
+     * metadata in place: this is a copy of the object onto itself with MetadataDirective=REPLACE,
+     * preceded by a HeadObject. To add one entry, read with getMetadata(), merge, and write back.
+     *
+     * What the copy-to-self keeps, and what it does not:
+     * - REPLACE replaces the system headers too, so ContentType, CacheControl, ContentDisposition,
+     *   ContentEncoding, ContentLanguage, Expires and WebsiteRedirectLocation are read from the
+     *   HeadObject and sent again, and so are a StorageClass other than STANDARD and an SSE-KMS
+     *   key (an SSE-S3 object is re-encrypted by the bucket default). $options overrides any of
+     *   them — e.g. $options['ContentType'] changes the type in the same copy.
+     * - Tags are kept (S3 copies them by default). An object ACL is NOT: pass $options['ACL']
+     *   again if the object had one (buckets with ACLs disabled, the default, have none).
+     * - The copy is conditional on the ETag the HeadObject saw (CopySourceIfMatch), so an object
+     *   replaced in between is not overwritten with stale headers: that returns false and the
+     *   object is left as the other writer left it. Pass $options['CopySourceIfMatch'] yourself
+     *   to make it conditional on an ETag you read earlier.
+     * - LastModified changes; on a versioned bucket a new version is written and the old one
+     *   stays. One CopyObject: an object larger than 5 GiB is refused by S3 (false). An object
+     *   encrypted with a customer-provided key (SSE-C) cannot be read by the HeadObject and fails.
+     * - No ChecksumAlgorithm is sent on any endpoint, whatever setCopyChecksumAlgorithm() says
+     *   (copy() follows that setting): Cloudflare R2 does not support it on CopyObject. R2
+     *   supports the REPLACE directive and the copy-source conditions used here.
+     *
+     * METADATA RULES (shared with presignedPutRequest()), checked before any request: keys are
+     * HTTP header-name tokens (letters, digits and !#$%&'*+.^_`|~-), lowercased here as S3 would
+     * — two keys that differ only in case are refused; values are strings (an int is accepted and
+     * cast) of printable ASCII without leading or trailing spaces, so they read back exactly as
+     * written (S3 would trim, and RFC 2047-encode non-ASCII); keys and values together may not
+     * exceed 2048 bytes, S3's limit. Percent-encode or base64 a value that needs more.
+     *
+     * @param string $key      Object key (the object must exist).
+     * @param array  $metadata The new user metadata, key => value, keys without "x-amz-meta-".
+     * @param array  $options  ADDITIONAL CopyObject parameters (ContentType, CacheControl,
+     *                         StorageClass, ACL, CopySourceIfMatch …). Must not contain Bucket,
+     *                         Key, CopySource, MetadataDirective or Metadata (case-insensitive).
+     * @param string $bucket   Bucket name (optional; uses the class default bucket if empty).
+     *
+     * @return bool True on success or no‑op; false on error (getLastError()), including a missing
+     *              object and an object changed during the call.
+     */
+    public static function setMetadata(string $key, array $metadata, array $options = [], string $bucket = ''): bool
+    {
+        $client = self::getClient();
+        if (self::isNoOperation()) {
+            return true;
+        } elseif ($client === null) {
+            return false;
+        }
+
+        $bucket = self::requireBucket('setMetadata', $bucket);
+        if ($bucket === false
+            || !self::requireNoReservedOptions('setMetadata', $options, self::SET_METADATA_RESERVED_OPTIONS)
+            || !self::requireObjectKey('setMetadata', $key, $bucket)
+        ) {
+            return false;
+        }
+
+        $metadata = self::normaliseUserMetadata('setMetadata', $metadata);
+        if ($metadata === false) {
+            return false;
+        }
+
+        try {
+            $head = self::getHead($key, $bucket);
+        } catch (AwsException $e) {
+            self::$lastError = $e->getStatusCode() === 404
+                ? "[AWS S3] setMetadata(): The object '{$key}' does not exist in bucket '{$bucket}'."
+                : "[AWS S3] setMetadata(): Error reading '{$key}' in bucket '{$bucket}': " . $e->getAwsErrorMessage();
+            return false;
+        } catch (\Throwable $e) {
+            self::$lastError = "[AWS S3] setMetadata(): Unexpected error reading '{$key}' in bucket '{$bucket}': " . $e->getMessage();
+            return false;
+        }
+
+        $args = [
+            'Bucket'            => $bucket,
+            'Key'               => $key,
+            'CopySource'        => $bucket . '/' . str_replace('%2F', '/', rawurlencode($key)),
+            'MetadataDirective' => 'REPLACE',
+            'Metadata'          => $metadata,
+        ];
+        foreach (self::PRESERVED_SYSTEM_HEADERS as $header) {
+            if (is_string($head[$header] ?? null) && $head[$header] !== '') {
+                $args[$header] = $head[$header];
+            }
+        }
+        if (($head['Expires'] ?? null) instanceof \DateTimeInterface) {
+            $args['Expires'] = $head['Expires'];
+        }
+        if (is_string($head['StorageClass'] ?? null) && $head['StorageClass'] !== '' && $head['StorageClass'] !== 'STANDARD') {
+            $args['StorageClass'] = $head['StorageClass'];
+        }
+        if (in_array($head['ServerSideEncryption'] ?? null, ['aws:kms', 'aws:kms:dsse'], true)) {
+            $args['ServerSideEncryption'] = $head['ServerSideEncryption'];
+            if (is_string($head['SSEKMSKeyId'] ?? null) && $head['SSEKMSKeyId'] !== '') {
+                $args['SSEKMSKeyId'] = $head['SSEKMSKeyId'];
+            }
+            if (!empty($head['BucketKeyEnabled'])) {
+                $args['BucketKeyEnabled'] = true;
+            }
+        }
+        if (is_string($head['ETag'] ?? null) && $head['ETag'] !== '') {
+            $args['CopySourceIfMatch'] = $head['ETag'];
+        }
+        // The caller's options win over what was carried over (but never over the reserved keys).
+        $args = array_merge($args, $options);
+
+        try {
+            $client->copyObject($args);
+
+            return true;
+        } catch (AwsException $e) {
+            if ($e->getStatusCode() === 412) {
+                self::$lastError = "[AWS S3] setMetadata(): The object '{$key}' in bucket '{$bucket}' changed while its metadata was being replaced; nothing was changed. Read it again and retry.";
+                return false;
+            }
+            self::$lastError = "[AWS S3] setMetadata(): Error replacing the metadata of '{$key}' in bucket '{$bucket}': " . $e->getAwsErrorMessage();
+            return false;
+        } catch (\Throwable $e) {
+            self::$lastError = "[AWS S3] setMetadata(): Unexpected error replacing the metadata of '{$key}' in bucket '{$bucket}': " . $e->getMessage();
+            return false;
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Helpers of the presigned, multipart and metadata methods
+    // ---------------------------------------------------------------------
+
+    /**
+     * Presigns $operation with SigV4 query signing, valid from now for $expiresIn seconds.
+     *
+     * The start time is passed explicitly, so X-Amz-Expires is exactly $expiresIn (the SDK would
+     * otherwise read the clock twice, and a second boundary in between shortens it by one).
+     *
+     * $signContentType: recent SDK versions leave Content-Type out of a presigned signature on
+     * purpose (getPresignHeaderDenyList()), which lets the client upload any type. When it is
+     * TRUE, the request is serialized as createPresignedRequest() does and signed by an S3 signer
+     * whose deny list keeps Content-Type, so it becomes a signed header. On an SDK that signs
+     * Content-Type anyway, the override changes nothing.
+     *
+     * @throws \Throwable Whatever the SDK throws.
+     */
+    private static function presign(S3Client $client, string $operation, array $args, int $expiresIn, bool $signContentType): \Psr\Http\Message\RequestInterface
+    {
+        $now = time();
+        $command = $client->getCommand($operation, $args);
+        if (!$signContentType) {
+            return $client->createPresignedRequest($command, $now + $expiresIn, ['start_time' => $now]);
+        }
+
+        $handlers = $command->getHandlerList();
+        $handlers->remove('signer');
+        if (empty($command['ChecksumAlgorithm']) && empty($command['AddContentMD5'])) {
+            $handlers->remove('s3.checksum');
+        }
+        $request = \Aws\serialize($command);
+
+        $signer = new class('s3', (string) $client->getConfig('signing_region')) extends \Aws\Signature\S3SignatureV4 {
+            protected function getPresignHeaderDenyList(): array
+            {
+                return ['x-amz-user-agent' => true];
+            }
+        };
+
+        return $signer->presign($request, $client->getCredentials()->wait(), $now + $expiresIn, ['start_time' => $now]);
+    }
+
+    /** Fails (lastError set) when $seconds is outside 1..604800. */
+    private static function requirePresignExpiry(string $method, int $seconds): bool
+    {
+        if ($seconds < 1 || $seconds > self::PRESIGN_MAX_SECONDS) {
+            self::$lastError = "[AWS S3] {$method}(): The expiry must be from 1 to " . self::PRESIGN_MAX_SECONDS . " seconds (7 days, the SigV4 maximum), got {$seconds}.";
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Fails (lastError set) on an empty key: presigning or listing with no key addresses the
+     * BUCKET (a presigned GET of "" is a presigned ListObjects).
+     */
+    private static function requireObjectKey(string $method, string $key, string $bucket): bool
+    {
+        if ($key === '') {
+            self::$lastError = "[AWS S3] {$method}(): The key in bucket '{$bucket}' cannot be empty.";
+            return false;
+        }
+
+        return true;
+    }
+
+    /** Fails (lastError set) on an empty UploadId or one with control characters. */
+    private static function requireUploadId(string $method, string $uploadId): bool
+    {
+        if ($uploadId === '' || preg_match('/[\x00-\x1F\x7F]/', $uploadId) === 1) {
+            self::$lastError = "[AWS S3] {$method}(): The UploadId must be a non-empty string without control characters.";
+            return false;
+        }
+
+        return true;
+    }
+
+    /** Whether $value is a media type such as "image/png" or "text/plain; charset=utf-8". */
+    private static function isMediaType(string $value): bool
+    {
+        return preg_match('~^[A-Za-z0-9!#$&^_.+\-]+/[A-Za-z0-9!#$&^_.+\-]+(?:[ \t]*;[\x20-\x7E]*)?$~D', $value) === 1;
+    }
+
+    /**
+     * User metadata checked against the rules in setMetadata()'s docblock, with lowercase keys.
+     *
+     * @return array<string, string>|false False with lastError set when a rule is broken.
+     */
+    private static function normaliseUserMetadata(string $method, array $metadata): array|false
+    {
+        $normalised = [];
+        $bytes = 0;
+        foreach ($metadata as $name => $value) {
+            if (is_int($name)) {
+                self::$lastError = "[AWS S3] {$method}(): The metadata must be key => value pairs; got the integer key {$name} (a list instead of a map?).";
+                return false;
+            }
+            $shownName = addcslashes($name, "\0..\37\177");
+            if ($name === '' || strspn($name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+.^_`|~-") !== strlen($name)) {
+                self::$lastError = "[AWS S3] {$method}(): The metadata key '{$shownName}' is not a header-name token (letters, digits and !#\$%&'*+.^_`|~-).";
+                return false;
+            }
+            if (is_int($value)) {
+                $value = (string) $value;
+            }
+            if (!is_string($value)) {
+                self::$lastError = "[AWS S3] {$method}(): The value of metadata key '{$shownName}' must be a string, got " . get_debug_type($value) . '.';
+                return false;
+            }
+            if (preg_match('/[^\x20-\x7E]/', $value) === 1 || trim($value, ' ') !== $value) {
+                self::$lastError = "[AWS S3] {$method}(): The value of metadata key '{$shownName}' must be printable ASCII without leading or trailing spaces (percent-encode or base64 it).";
+                return false;
+            }
+
+            $lower = strtolower($name);
+            if (isset($normalised[$lower])) {
+                self::$lastError = "[AWS S3] {$method}(): The metadata key '{$shownName}' is given twice (keys are case-insensitive).";
+                return false;
+            }
+            $normalised[$lower] = $value;
+            $bytes += strlen($lower) + strlen($value);
+        }
+
+        if ($bytes > self::USER_METADATA_MAX_BYTES) {
+            self::$lastError = "[AWS S3] {$method}(): The metadata takes {$bytes} bytes; S3 allows " . self::USER_METADATA_MAX_BYTES . ' (keys and values together).';
+            return false;
+        }
+
+        return $normalised;
+    }
+
+    /**
+     * The parts of completeMultipartUpload(), validated and sorted.
+     *
+     * @return list<array{PartNumber: int, ETag: string}>|string The parts, or what is wrong with them.
+     */
+    private static function normaliseCompletedParts(array $parts): array|string
+    {
+        if ($parts === []) {
+            return 'The list of parts is empty.';
+        }
+        if (count($parts) > self::MAX_PART_NUMBER) {
+            return 'The list holds more than ' . self::MAX_PART_NUMBER . ' parts.';
+        }
+
+        $sorted = [];
+        foreach ($parts as $index => $part) {
+            $at = 'Part entry ' . var_export($index, true);
+            if (!is_array($part)) {
+                return "{$at} is not an array with PartNumber and ETag.";
+            }
+
+            $number = $part['PartNumber'] ?? null;
+            if (is_string($number) && $number !== '' && strlen($number) <= 5 && ctype_digit($number)) {
+                $number = (int) $number;
+            }
+            if (!is_int($number) || $number < 1 || $number > self::MAX_PART_NUMBER) {
+                return "{$at} has no PartNumber from 1 to " . self::MAX_PART_NUMBER . '.';
+            }
+
+            $etag = $part['ETag'] ?? null;
+            if (!is_string($etag) || $etag === '' || strlen($etag) > 1024 || preg_match('/[^\x20-\x7E]/', $etag) === 1) {
+                return "{$at} has no ETag (a non-empty string of printable ASCII).";
+            }
+
+            if (isset($sorted[$number])) {
+                return "Part number {$number} is given twice.";
+            }
+            $sorted[$number] = ['PartNumber' => $number, 'ETag' => $etag];
+        }
+        ksort($sorted);
+
+        return array_values($sorted);
     }
 
     /**

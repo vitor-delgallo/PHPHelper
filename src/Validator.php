@@ -183,6 +183,209 @@ class Validator {
     }
 
     /**
+     * Whether a password appears in the Have I Been Pwned "Pwned Passwords" corpus of passwords
+     * exposed in data breaches — the blocklist check NIST SP 800-63B asks for — without the
+     * password, or even its full hash, ever leaving the server.
+     *
+     * K-ANONYMITY. Only the first 5 hex characters of the password's SHA-1 (uppercase) are sent:
+     * GET https://api.pwnedpasswords.com/range/{prefix}. The service answers with every suffix it
+     * knows under that prefix, one "SUFFIX:COUNT" line each (hundreds of them), and the match is
+     * made here. The request carries "Add-Padding: true", so the service pads the answer with
+     * dummy entries of count 0 and its size does not reveal the prefix; those entries are ignored.
+     *
+     * THE DEFAULT LOOKUP (when $lookup is NULL) needs ext-curl. It verifies TLS, follows no
+     * redirect, speaks https only, gives up after 3 s connecting and 5 s in total, and sends the
+     * generic User-Agent "PHPHelper" — nothing that identifies the site or a person. A proxy set in
+     * the environment (https_proxy) is honoured.
+     *
+     * WHEN THE LOOKUP FAILS — unreachable, too slow, a status other than 200, a body that is not a
+     * range response — a PwnedPasswordLookupException is thrown: an unanswered lookup is never
+     * reported as "not pwned". Decide what it means for you:
+     *
+     *     try {
+     *         $pwned = Validator::isPasswordPwned($password);
+     *     } catch (PwnedPasswordLookupException $e) {
+     *         error_log('Pwned Passwords unavailable: ' . $e->getMessage());
+     *         $pwned = false;   // fail OPEN: an outage of the service never blocks a sign-up
+     *         // $pwned = true; // fail CLOSED: refuse new passwords until the check is back
+     *     }
+     *
+     * Failing open is the usual choice for sign-ups and password changes (the check is one layer
+     * among several); failing closed suits a forced reset after a breach.
+     *
+     * NO EXCEPTION CARRIES THE HASH. The rest of the SHA-1 (35 of its 40 hex characters, unsalted:
+     * enough to test guesses offline) never leaves this method, not even in a trace: the password,
+     * the hash suffix and the response body are #[\SensitiveParameter] in every frame they pass
+     * through, and no message quotes them. Only the 5-character prefix reaches a $lookup of yours.
+     *
+     * @param string $password The password, as the user typed it (no trimming or normalization is
+     *                         applied: the corpus holds the exact strings that leaked).
+     * @param callable|null $lookup fn(string $prefix): string — given the 5 uppercase hex
+     *                         characters, returns the range response body ("SUFFIX:COUNT" lines;
+     *                         CRLF, LF, lowercase hex and zero-padded counts are all read; a
+     *                         count is read by its value, one above PHP_INT_MAX as PHP_INT_MAX).
+     *                         NULL asks the API as described above. Inject it for tests, a local
+     *                         copy of the corpus (offline use) or a cache in front of the API; an
+     *                         exception it throws reaches the caller unchanged, so throw
+     *                         PwnedPasswordLookupException from it to keep one failure type.
+     * @param int $minCount How many breaches make a password count as pwned: 1 (the default) is
+     *                      "seen even once"; a higher threshold lets through passwords seen only
+     *                      rarely. At least 1.
+     * @return bool TRUE when the password was seen in at least $minCount breaches; FALSE when it
+     *              was seen fewer times or never.
+     *
+     * @throws \InvalidArgumentException When $minCount is below 1, or $lookup returns something
+     *                                   other than a string.
+     * @throws PwnedPasswordLookupException When the default lookup gets no answer (getCode() is the
+     *                                   HTTP status, 0 when none was received), or the body
+     *                                   (from either lookup) holds a line that is not
+     *                                   "SUFFIX:COUNT" or no line at all.
+     *
+     * @see https://haveibeenpwned.com/API/v3#PwnedPasswords
+     */
+    public static function isPasswordPwned(
+        #[\SensitiveParameter] string $password,
+        ?callable $lookup = null,
+        int $minCount = 1
+    ): bool {
+        if ($minCount < 1) {
+            throw new \InvalidArgumentException("Validator::isPasswordPwned(): \$minCount must be at least 1, got {$minCount}.");
+        }
+
+        $hash = strtoupper(sha1($password));
+        $prefix = substr($hash, 0, 5);
+        $suffix = substr($hash, 5);
+
+        $body = $lookup !== null ? $lookup($prefix) : self::fetchPwnedRange($prefix);
+        if (!is_string($body)) {
+            throw new \InvalidArgumentException(
+                'Validator::isPasswordPwned(): $lookup must return the range response body as a string, got '
+                . get_debug_type($body) . '.'
+            );
+        }
+
+        return self::pwnedRangeCount($body, $suffix) >= $minCount;
+    }
+
+    /**
+     * The count of $suffix in a range response body; 0 when it is absent or only a padding entry.
+     * A count is read by its value: leading zeros do not make it large, and one above PHP_INT_MAX
+     * is PHP_INT_MAX.
+     *
+     * Both parameters are #[\SensitiveParameter]: this is the frame a malformed body throws from,
+     * and $suffix is 35 of the 40 hex characters of the password's unsalted SHA-1.
+     *
+     * @throws PwnedPasswordLookupException On a line that is not "SUFFIX:COUNT", or no line at all.
+     *                                      The message quotes neither the body nor the suffix.
+     */
+    private static function pwnedRangeCount(
+        #[\SensitiveParameter] string $body,
+        #[\SensitiveParameter] string $suffix
+    ): int {
+        if (str_starts_with($body, "\xEF\xBB\xBF")) {
+            $body = substr($body, 3);
+        }
+
+        $count = 0;
+        $lines = 0;
+        foreach (explode("\n", $body) as $number => $line) {
+            $line = trim($line, " \t\r");
+            if ($line === '') {
+                continue;
+            }
+            // Anchored, linear, and /D so "$" does not match before a trailing newline. The body
+            // is not quoted in the message: it may be a whole HTML page.
+            if (preg_match('/^([0-9A-Fa-f]{35}):([0-9]{1,20})$/D', $line, $match) !== 1) {
+                throw new PwnedPasswordLookupException(
+                    'Validator::isPasswordPwned(): the lookup did not return a range response (line '
+                    . ($number + 1) . ' is not "SUFFIX:COUNT").'
+                );
+            }
+            $lines++;
+
+            if (strtoupper($match[1]) === $suffix) {
+                // By value, not by length: "0000000000000000000" is a padding entry (0), and
+                // "00000000000000000002" is 2. Without its leading zeros ('' for 0, which (int)
+                // reads as 0), a count is compared with PHP_INT_MAX as a digit string: at equal
+                // lengths the string order is the numeric order, so nothing overflows.
+                $digits = ltrim($match[2], '0');
+                $max = (string) PHP_INT_MAX;
+                $fits = strlen($digits) < strlen($max)
+                    || (strlen($digits) === strlen($max) && strcmp($digits, $max) <= 0);
+                $seen = $fits ? (int) $digits : PHP_INT_MAX;
+                // A padding entry has a count of 0, and never wins over a real one.
+                $count = max($count, $seen);
+            }
+        }
+
+        if ($lines === 0) {
+            throw new PwnedPasswordLookupException('Validator::isPasswordPwned(): the lookup returned an empty range response.');
+        }
+
+        return $count;
+    }
+
+    /**
+     * The default lookup of isPasswordPwned(): the range response for $prefix, from the API.
+     *
+     * $prefix is what the API sees anyway, but it is still the first 5 hex characters of the
+     * password's hash: #[\SensitiveParameter] keeps it out of the traces this frame throws with,
+     * where it would complete a suffix leaked elsewhere.
+     *
+     * @throws PwnedPasswordLookupException When there is no 200 answer. The message carries the
+     *                                      cURL error or the status, never the body.
+     */
+    private static function fetchPwnedRange(#[\SensitiveParameter] string $prefix): string {
+        if (!extension_loaded('curl')) {
+            throw new PwnedPasswordLookupException(
+                'Validator::isPasswordPwned(): the default lookup needs ext-curl; pass a $lookup of your own.'
+            );
+        }
+
+        $ch = curl_init('https://api.pwnedpasswords.com/range/' . $prefix);
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_FOLLOWLOCATION => false,
+            CURLOPT_CONNECTTIMEOUT => 3,
+            CURLOPT_TIMEOUT        => 5,
+            CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_SSL_VERIFYHOST => 2,
+            CURLOPT_USERAGENT      => 'PHPHelper',
+            CURLOPT_HTTPHEADER     => ['Add-Padding: true', 'Accept: text/plain'],
+            // '' advertises every encoding cURL can decode; the answers are large and compress well.
+            CURLOPT_ENCODING       => '',
+        ]);
+        if (defined('CURLOPT_PROTOCOLS_STR')) {
+            curl_setopt($ch, CURLOPT_PROTOCOLS_STR, 'https');
+            curl_setopt($ch, CURLOPT_REDIR_PROTOCOLS_STR, 'https');
+        } else {
+            curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+            curl_setopt($ch, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
+        }
+
+        $body = curl_exec($ch);
+        $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $errNo = curl_errno($ch);
+        $errMsg = curl_error($ch);
+        unset($ch);
+
+        if ($body === false || $errNo !== 0) {
+            throw new PwnedPasswordLookupException(
+                'Validator::isPasswordPwned(): the Pwned Passwords API could not be reached: ' . ($errMsg !== '' ? $errMsg : 'unknown cURL error') . '.',
+                $status
+            );
+        }
+        if ($status !== 200) {
+            throw new PwnedPasswordLookupException(
+                "Validator::isPasswordPwned(): the Pwned Passwords API answered HTTP {$status}.",
+                $status
+            );
+        }
+
+        return (string) $body;
+    }
+
+    /**
      * Validates whether the given password meets the configured strength requirements.
      *
      * RULES. Every rule is optional; only the keys below are accepted. Each value must be an
@@ -201,6 +404,18 @@ class Validator {
      *   'maxDigits'       Maximum 0-9                    (default: NO limit)
      *   'minSpecialChars' Minimum special characters     (default 1)
      *   'maxSpecialChars' Maximum special characters     (default: NO limit)
+     *   'notEqualTo'      Values the password must differ from (default: none) — see below
+     *
+     * 'notEqualTo' takes a LIST of strings, not an integer: the context-specific words a password
+     * must not be — the user's e-mail address, username, name, the site's or company's name. The
+     * password is refused when it EQUALS one of them, ignoring case with full Unicode case folding
+     * ("STRASSE" equals "Straße"); with ext-intl both sides are also NFKC-normalized first, so a
+     * fullwidth or decomposed spelling ("ｊｏｈｎ", "e" + combining accent) is the same word. It is
+     * an equality test, not a substring one: "ana@example.com" refuses exactly that password, not
+     * "ana@example.com!". Pass the local part of the e-mail as a value of its own to refuse it too.
+     * NULL entries and "" are skipped (an optional field that is empty), and so is a value that is
+     * not valid UTF-8 (it cannot equal a valid password). Anything else that is not a string — or
+     * a 'notEqualTo' that is not an array — throws.
      *
      * A max* rule of 0 means AT MOST ZERO — it is honoured, not treated as "unset". Because the
      * matching min* rules default to 1, forbidding a category requires passing BOTH bounds:
@@ -225,16 +440,43 @@ class Validator {
      * lookaheads, which hit PCRE's backtrack limit on long passwords with large min/max rules
      * and then returned FALSE for passwords that satisfied every rule.
      *
+     * A NIST SP 800-63B STYLE POLICY. The defaults above are composition rules, which NIST no
+     * longer recommends: it asks for length (at least 15 characters for a password that is the
+     * only factor, 8 with a second factor; accept at least 64), no composition rules, and a
+     * blocklist of breached and context-specific values. That is:
+     *
+     *     $ok = Validator::validatePassword($password, [
+     *         'minLength' => 15, 'maxLength' => 128,
+     *         'minLowercase' => 0, 'minUppercase' => 0, 'minDigits' => 0, 'minSpecialChars' => 0,
+     *         'notEqualTo' => [
+     *             is_string($email) ? $email : null,
+     *             is_string($email) ? (strstr($email, '@', true) ?: null) : null,
+     *             $username, 'Example Corp',
+     *         ],
+     *     ]) && !Validator::isPasswordPwned($password);   // see isPasswordPwned() for its failures
+     *
+     * The is_string() guards and the "?: null" matter: $email is what a visitor typed, before the
+     * e-mail itself is validated — NULL for a missing field ($_POST['email'] ?? null), an array
+     * for "email[]=", an address without "@", for which strstr() returns FALSE — and 'notEqualTo'
+     * throws on a value that is neither a string nor NULL (strstr() itself raises a deprecation
+     * for NULL and a \TypeError for an array). NULL is skipped, so the policy still answers TRUE or
+     * FALSE. $username here is the account's own, a string or NULL; guard it the same way if it
+     * is raw input too.
+     *
+     * Every printable character counts toward the length, spaces included; only line breaks and
+     * invalid UTF-8 are refused (see above).
+     *
      * @param string|null $password The password to test. Null or "" returns FALSE.
      * @param array $rules Rule overrides; see above. Defaults to the rule set above.
      * @return bool TRUE if the password satisfies every rule, FALSE otherwise.
      *
      * @throws \InvalidArgumentException If a rule key is unknown, or a rule value is not an
-     *                                   integer >= 0, or a max* rule is lower than its min*.
+     *                                   integer >= 0, or a max* rule is lower than its min*, or
+     *                                   'notEqualTo' is not an array of strings (and NULLs).
      *
      * @ref https://stackoverflow.com/questions/2637896/php-regular-expression-for-strong-password-validation/2639151
      */
-    public static function validatePassword(?string $password, array $rules = []): bool {
+    public static function validatePassword(#[\SensitiveParameter] ?string $password, array $rules = []): bool {
         $defaultKeys = [
             'minLength', 'maxLength',
             'minLowercase', 'maxLowercase',
@@ -243,13 +485,18 @@ class Validator {
             'minSpecialChars', 'maxSpecialChars'
         ];
 
-        $unknownKeys = array_diff(array_keys($rules), $defaultKeys);
+        $unknownKeys = array_diff(array_keys($rules), $defaultKeys, ['notEqualTo']);
         if (!empty($unknownKeys)) {
             throw new \InvalidArgumentException(
                 'Validator::validatePassword(): unknown rule(s) "' . implode('", "', $unknownKeys)
-                . '". Accepted rules: ' . implode(', ', $defaultKeys) . '.'
+                . '". Accepted rules: ' . implode(', ', $defaultKeys) . ', notEqualTo.'
             );
         }
+
+        // Checked before the password is looked at, like the integer rules: a malformed policy
+        // throws whatever the password is.
+        $forbidden = self::passwordForbiddenValues($rules['notEqualTo'] ?? null);
+        unset($rules['notEqualTo']);
 
         $minDefaults = [
             'minLength' => 8,
@@ -325,7 +572,71 @@ class Validator {
             }
         }
 
+        if ($forbidden !== []) {
+            $folded = self::foldForComparison($password);
+            foreach ($forbidden as $value) {
+                if (hash_equals($value, $folded)) {
+                    return false;
+                }
+            }
+        }
+
         return true;
+    }
+
+    /**
+     * The 'notEqualTo' rule of validatePassword(), validated and folded for comparison.
+     *
+     * @param mixed $values The rule as given (NULL when omitted).
+     * @return list<string> The values, NFKC-normalized (with ext-intl) and case-folded.
+     *
+     * @throws \InvalidArgumentException When it is not an array of strings and NULLs.
+     */
+    private static function passwordForbiddenValues(mixed $values): array {
+        if ($values === null) {
+            return [];
+        }
+        if (!is_array($values)) {
+            throw new \InvalidArgumentException(
+                'Validator::validatePassword(): rule "notEqualTo" must be an array of strings, got '
+                . get_debug_type($values) . '.'
+            );
+        }
+
+        $folded = [];
+        foreach ($values as $index => $value) {
+            if ($value === null) {
+                continue;
+            }
+            if (!is_string($value)) {
+                throw new \InvalidArgumentException(
+                    'Validator::validatePassword(): rule "notEqualTo" must hold strings (or NULL), got '
+                    . get_debug_type($value) . ' at index ' . var_export($index, true) . '.'
+                );
+            }
+            if ($value === '' || !mb_check_encoding($value, 'UTF-8')) {
+                continue;
+            }
+            $folded[] = self::foldForComparison($value);
+        }
+
+        return $folded;
+    }
+
+    /**
+     * A valid UTF-8 string in the form two spellings of one word share: NFKC (when ext-intl is
+     * loaded), then full Unicode case folding. $value is the password too, hence
+     * #[\SensitiveParameter].
+     */
+    private static function foldForComparison(#[\SensitiveParameter] string $value): string {
+        if (class_exists(\Normalizer::class)) {
+            $normalized = \Normalizer::normalize($value, \Normalizer::FORM_KC);
+            if (is_string($normalized)) {
+                $value = $normalized;
+            }
+        }
+
+        return mb_convert_case($value, MB_CASE_FOLD, 'UTF-8');
     }
 
     /**

@@ -73,6 +73,44 @@ class HTTP {
     ];
 
     /**
+     * IPv4 blocks that isPublicIp() refuses: every block of the IANA IPv4 Special-Purpose Address
+     * Registry that is not globally reachable, plus multicast. Whole blocks on purpose: the few
+     * anycast /32s inside 192.0.0.0/24 that the registry marks as global are no webhook target.
+     */
+    private const NON_PUBLIC_IPV4 = [
+        '0.0.0.0/8',       // "this network"; 0.0.0.0 is the unspecified address (RFC 791, 1122)
+        '10.0.0.0/8',      // private use (RFC 1918)
+        '100.64.0.0/10',   // shared address space, carrier-grade NAT (RFC 6598)
+        '127.0.0.0/8',     // loopback (RFC 1122)
+        '169.254.0.0/16',  // link-local (RFC 3927): the cloud metadata service is 169.254.169.254
+        '172.16.0.0/12',   // private use (RFC 1918)
+        '192.0.0.0/24',    // IETF protocol assignments (RFC 6890)
+        '192.0.2.0/24',    // documentation, TEST-NET-1 (RFC 5737)
+        '192.88.99.0/24',  // deprecated 6to4 relay anycast (RFC 7526)
+        '192.168.0.0/16',  // private use (RFC 1918)
+        '198.18.0.0/15',   // benchmarking (RFC 2544)
+        '198.51.100.0/24', // documentation, TEST-NET-2 (RFC 5737)
+        '203.0.113.0/24',  // documentation, TEST-NET-3 (RFC 5737)
+        '224.0.0.0/4',     // multicast (RFC 5771)
+        '240.0.0.0/4',     // reserved (RFC 1112), which holds 255.255.255.255, the limited broadcast
+    ];
+
+    /**
+     * IPv6 blocks INSIDE the global unicast space 2000::/3 that isPublicIp() refuses, from the IANA
+     * IPv6 Special-Purpose Address Registry. Everything outside 2000::/3 is refused anyway: loopback,
+     * unspecified, unique-local fc00::/7, link-local fe80::/10, site-local, multicast ff00::/8,
+     * discard-only, segment-routing SIDs and every block IANA has not allocated.
+     */
+    private const NON_PUBLIC_IPV6 = [
+        '2001::/23',     // IETF protocol assignments (RFC 2928): Teredo, benchmarking, ORCHID, ...
+        '2001:db8::/32', // documentation (RFC 3849)
+        '3fff::/20',     // documentation (RFC 9637)
+    ];
+
+    /** The options resolvePublicUrl() and callWebService()'s $ssrfGuard accept. */
+    private const SSRF_OPTIONS = ['allowHttp', 'resolver', 'ports', 'allowedRanges'];
+
+    /**
      * Sends an HTTP request using cURL and returns the response body.
      *
      * Static like the rest of the class (it holds no state). It used to be the one instance method,
@@ -156,7 +194,8 @@ class HTTP {
      *                          value, which is coerced to NULL — means no transfer timeout at all
      *                          (and cURL's own 300s connect timeout). 0 means the same to cURL.
      * @param int|null $sslHost CURLOPT_SSL_VERIFYHOST: 0, 1 or 2. Any other value is coerced to 2.
-     *                          NULL leaves cURL's default (2) in place.
+     *                          NULL leaves cURL's default (2) in place. In guarded mode only NULL
+     *                          and 2 are accepted: anything else throws (see $ssrfGuard).
      * @param int|null $sslPeer CURLOPT_SSL_VERIFYPEER: 0 disables peer certificate verification,
      *                          any other value enables it. NULL leaves cURL's default (enabled) in
      *                          place. SECURITY: passing 0 disables TLS certificate validation and
@@ -171,6 +210,40 @@ class HTTP {
      *                          to every hop as well (libcurl only withholds Authorization and Cookie
      *                          from a different host), so do not put secrets in other headers of a
      *                          request that may be redirected off-site.
+     *                          Ignored in guarded mode, which never follows a redirect.
+     * @param array|null $ssrfGuard NULL (the default): no guard, everything above applies as it
+     *                          always has. An ARRAY — [] for the defaults — turns on GUARDED MODE,
+     *                          for a URL that came from outside (a webhook, an avatar or feed URL):
+     *                          - the URL ($queryParams included) goes through resolvePublicUrl(),
+     *                            whose options this array holds ('allowHttp', 'resolver', 'ports',
+     *                            'allowedRanges'). So https only by default, no credentials in the
+     *                            URL, and every address the host resolves to must be public. The
+     *                            request goes to the URL as resolvePublicUrl() rebuilt it.
+     *                          - the connection is PINNED to the vetted addresses with
+     *                            CURLOPT_RESOLVE: cURL does not ask the DNS again, so a name that was
+     *                            public when checked cannot be rebound to 127.0.0.1 before the
+     *                            connection (DNS rebinding);
+     *                          - no proxy is used, not even one set in the environment
+     *                            (http_proxy, https_proxy, all_proxy): a proxy would resolve the name
+     *                            itself and the pin would mean nothing;
+     *                          - redirects are never followed, whatever $maxRedirects says: a 3xx
+     *                            comes back as the error envelope with that status. A Location is a
+     *                            new URL, to be vetted with a new call;
+     *                          - only the allowed schemes are spoken (CURLOPT_PROTOCOLS and the
+     *                            redirect protocols);
+     *                          - TLS is verified (peer and host name); $sslPeer = 0, or a $sslHost
+     *                            that is neither NULL nor 2 (5 included, which the unguarded mode
+     *                            coerces to 2), throws instead.
+     *                          A refused URL — one resolvePublicUrl() throws UnsafeUrlException for
+     *                          — does NOT throw here: it returns the error envelope with code 0 and
+     *                          a msg starting "Refused by the SSRF guard: ", like any other request
+     *                          that cannot be made. That covers every refusal of the guard, not an
+     *                          argument of the wrong type: $url is still a string parameter, so a
+     *                          non-string a client sent (an array from "url[]=", null from a missing
+     *                          field) raises PHP's \TypeError before the guard runs. Check
+     *                          is_string() at the boundary, or vet raw user input with
+     *                          resolvePublicUrl() first, which refuses it as REASON_SYNTAX. Keep a
+     *                          $timeout: the target is a server someone else chose.
      *
      * @return string The raw 2xx response body, or the JSON error envelope described above.
      *
@@ -180,6 +253,8 @@ class HTTP {
      *                                   neither a \CURLFile nor a path to a readable regular file;
      *                                   or if $useRaw is set and $postData cannot be JSON-encoded
      *                                   (e.g. invalid UTF-8, NAN) — that used to send an EMPTY body.
+     *                                   In guarded mode also on an invalid $ssrfGuard option, when
+     *                                   $sslPeer is 0, and when $sslHost is neither NULL nor 2.
      */
     public static function callWebService(
         string $url,
@@ -194,10 +269,24 @@ class HTTP {
         ?int $sslPeer = null,
         int $httpVersion = CURL_HTTP_VERSION_NONE,
         string $encoding = '',
-        int $maxRedirects = 10
+        int $maxRedirects = 10,
+        ?array $ssrfGuard = null
     ): string {
         if (!extension_loaded('curl')) {
             return self::buildErrorEnvelope(0, 'cURL extension not loaded', null);
+        }
+
+        // Guarded mode: the caller's own mistakes throw before anything is sent or resolved.
+        $guard = $ssrfGuard !== null ? self::ssrfOptions($ssrfGuard) : null;
+        if ($guard !== null) {
+            // Strict here, where the unguarded mode coerces an out-of-range $sslHost to 2: with the
+            // guard, NULL (cURL's default, 2) and 2 are the only values, as documented.
+            if ($sslPeer === 0 || ($sslHost !== null && $sslHost !== 2)) {
+                throw new \InvalidArgumentException(
+                    'callWebService(): the SSRF guard keeps TLS verification on; do not pass $sslPeer = 0, or a $sslHost other than 2, with $ssrfGuard.'
+                );
+            }
+            $maxRedirects = 0;
         }
 
         // A raw string body cannot be carried by a multipart/form-data request. Reject the
@@ -282,6 +371,19 @@ class HTTP {
         // Not empty(): the raw string body "0" is a real body.
         $hasBody = is_array($postData) ? $postData !== [] : $postData !== '';
 
+        // Resolved last, right before connecting, so the pinned addresses are as fresh as they
+        // can be. Every caller mistake has been reported by now.
+        $pinned = [];
+        if ($guard !== null) {
+            try {
+                $target = self::resolvePublicUrl($builtUrl, $ssrfGuard);
+            } catch (UnsafeUrlException $e) {
+                return self::buildErrorEnvelope(0, 'Refused by the SSRF guard: ' . $e->getMessage(), null);
+            }
+            $builtUrl = $target['url'];
+            $pinned = $target['curlResolve'];
+        }
+
         $ch = curl_init();
 
         curl_setopt($ch, CURLOPT_URL, $builtUrl);
@@ -290,12 +392,24 @@ class HTTP {
         curl_setopt($ch, CURLOPT_HTTP_VERSION, $httpVersion);
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
 
+        $schemes = $guard === null || $guard['allowHttp'] ? ['http', 'https'] : ['https'];
         if (defined('CURLOPT_PROTOCOLS_STR')) {
-            curl_setopt($ch, CURLOPT_PROTOCOLS_STR, 'http,https');
-            curl_setopt($ch, CURLOPT_REDIR_PROTOCOLS_STR, 'http,https');
+            curl_setopt($ch, CURLOPT_PROTOCOLS_STR, implode(',', $schemes));
+            curl_setopt($ch, CURLOPT_REDIR_PROTOCOLS_STR, implode(',', $schemes));
         } else {
-            curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
-            curl_setopt($ch, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+            $mask = in_array('http', $schemes, true) ? CURLPROTO_HTTP | CURLPROTO_HTTPS : CURLPROTO_HTTPS;
+            curl_setopt($ch, CURLOPT_PROTOCOLS, $mask);
+            curl_setopt($ch, CURLOPT_REDIR_PROTOCOLS, $mask);
+        }
+
+        if ($guard !== null) {
+            if ($pinned !== []) {
+                curl_setopt($ch, CURLOPT_RESOLVE, $pinned);
+            }
+            // "" disables every proxy, including the ones named by environment variables.
+            curl_setopt($ch, CURLOPT_PROXY, '');
+            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+            curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
         }
 
         if ($hasBody) curl_setopt($ch, CURLOPT_POSTFIELDS, $postData);
@@ -945,6 +1059,433 @@ class HTTP {
         $mask = (0xFF << (8 - $remainder)) & 0xFF;
 
         return (ord($ipBinary[$fullBytes]) & $mask) === (ord($networkBinary[$fullBytes]) & $mask);
+    }
+
+    /**
+     * Whether $ip is a PUBLIC address: one that may be reached on the internet, as opposed to this
+     * machine, its local networks or a reserved block. It is the address test of the SSRF guard
+     * (resolvePublicUrl()).
+     *
+     * NOT public, following the IANA IPv4 and IPv6 Special-Purpose Address Registries:
+     * - IPv4: 0.0.0.0/8 (unspecified, "this network"), 10/8, 172.16/12, 192.168/16 (private),
+     *   100.64/10 (carrier-grade NAT), 127/8 (loopback), 169.254/16 (link-local — where the cloud
+     *   metadata service answers), 192.0.0/24 (IETF), 192.0.2/24, 198.51.100/24, 203.0.113/24
+     *   (documentation), 192.88.99/24 (deprecated 6to4 relay), 198.18/15 (benchmarking), 224/4
+     *   (multicast), 240/4 (reserved) and 255.255.255.255 (broadcast).
+     * - IPv6: everything outside the global unicast block 2000::/3 — "::", "::1", unique-local
+     *   fc00::/7 (which holds the AWS metadata address fd00:ec2::254), link-local fe80::/10,
+     *   multicast ff00::/8, the deprecated IPv4-compatible ::/96 — and, inside it, 2001::/23 (IETF:
+     *   Teredo, benchmarking, ORCHID), 2001:db8::/32 and 3fff::/20 (documentation).
+     * - An IPv6 address that carries an IPv4 one is judged BY THAT IPv4 address: IPv4-mapped
+     *   ::ffff:0:0/96, NAT64 64:ff9b::/96 and 6to4 2002::/16 ("2002:7f00:1::" is 127.0.0.1, so not
+     *   public; "::ffff:8.8.8.8" is public).
+     *
+     * Only a plain address is read: no brackets, no zone ("fe80::1%eth0"), no port, no surrounding
+     * whitespace, and only the canonical dotted-quad form of IPv4 — "127.1", "2130706433",
+     * "0x7f.0.0.1" and "010.0.0.1" are not addresses here, whatever other parsers make of them.
+     *
+     * @param string $ip The address to judge.
+     * @return bool TRUE for a public address; FALSE for a non-public one and for anything that is
+     *              not an address.
+     */
+    public static function isPublicIp(string $ip): bool {
+        if (filter_var($ip, FILTER_VALIDATE_IP) === false) {
+            return false;
+        }
+        $packed = inet_pton($ip);
+        if ($packed === false) {
+            return false;
+        }
+        if (strlen($packed) === 4) {
+            return self::isPublicIpv4($packed);
+        }
+
+        $embedded = self::embeddedIpv4($packed);
+        if ($embedded !== null) {
+            return self::isPublicIpv4($embedded);
+        }
+        // Outside 2000::/3 nothing is globally routable.
+        if ((ord($packed[0]) & 0xE0) !== 0x20) {
+            return false;
+        }
+        foreach (self::NON_PUBLIC_IPV6 as $range) {
+            if (self::ipInRange($ip, $range)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /** @param string $packed 4 bytes. */
+    private static function isPublicIpv4(string $packed): bool {
+        $ip = (string) inet_ntop($packed);
+        foreach (self::NON_PUBLIC_IPV4 as $range) {
+            if (self::ipInRange($ip, $range)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * The IPv4 address an IPv6 address carries, as 4 bytes: IPv4-mapped (::ffff:a.b.c.d), NAT64
+     * (64:ff9b::a.b.c.d) and 6to4 (2002:aabb:ccdd::/48). NULL for any other address.
+     *
+     * @param string $packed 16 bytes.
+     */
+    private static function embeddedIpv4(string $packed): ?string {
+        if (substr($packed, 0, 12) === str_repeat("\0", 10) . "\xff\xff") {
+            return substr($packed, 12);
+        }
+        if (substr($packed, 0, 12) === "\x00\x64\xff\x9b" . str_repeat("\0", 8)) {
+            return substr($packed, 12);
+        }
+        if (substr($packed, 0, 2) === "\x20\x02") {
+            return substr($packed, 2, 4);
+        }
+
+        return null;
+    }
+
+    /**
+     * The SSRF guard: vets a URL that came from outside (a webhook, an avatar or feed URL a user
+     * typed) before the server requests it, and returns what is needed to request THAT address and
+     * no other.
+     *
+     * 1. The URL must be absolute, "scheme://authority/rest", in printable ASCII — a host may be
+     *    internationalized (converted to punycode with ext-intl; refused without it), but the path
+     *    and query must already be percent-encoded. Whitespace, control characters and backslashes
+     *    are refused anywhere: parsers disagree about them, and the guard must read the URL
+     *    exactly as cURL will.
+     * 2. Only https is allowed — and http too with 'allowHttp'. No userinfo ("user:pass@host",
+     *    "good.example@evil.example"): it is refused, never stripped.
+     * 3. The host is lowercased and loses one trailing dot ("Example.COM." → "example.com").
+     *    "localhost" and "*.localhost" are refused outright (RFC 6761: they are always this
+     *    machine). A host whose last label is a number ("2130706433", "0x7f.1", "127.1",
+     *    "010.0.0.1") is refused unless it is a canonical dotted-quad IPv4 address: cURL and
+     *    browsers read those forms as addresses (2130706433 is 127.0.0.1).
+     * 4. The host is RESOLVED — A and AAAA — and EVERY address must be public (isPublicIp()) or in
+     *    'allowedRanges'. The check is on the addresses, never on the host's spelling, so a name
+     *    that points to 127.0.0.1 or 169.254.169.254 is refused like the address itself. A literal
+     *    address in the URL ("https://203.0.113.9/", "https://[2001:db8::1]/") is checked the
+     *    same way, without DNS.
+     * 5. The result names the vetted addresses. Request the URL with the connection PINNED to them
+     *    — 'curlResolve' is ready for CURLOPT_RESOLVE — or a second DNS answer could differ from
+     *    the first (DNS rebinding: public when checked, 127.0.0.1 when connecting). Do not follow
+     *    redirects: a Location header is a new URL, to be vetted again. callWebService() does all
+     *    of this when given $ssrfGuard.
+     *
+     * The default resolver asks the DNS for the absolute name ("example.com.") with
+     * dns_get_record(); it does not read the hosts file. Inject 'resolver' for tests, or to use a
+     * resolver of your own.
+     *
+     * @param mixed $url The URL to vet, as it came in: a string, or a \Stringable (a PSR-7 URI),
+     *                   read as its string. Anything else (an array from "url[]=", null from a
+     *                   missing field, a number) is refused as REASON_SYNTAX, not a \TypeError, so
+     *                   the one catch below covers whatever a client sends.
+     * @param array $options
+     *        - 'allowHttp' (bool, default FALSE): also allow http://. The request then travels in the
+     *          clear; keep it off unless the target cannot speak https.
+     *        - 'resolver' (callable|null): fn(string $host): array — every IP address of $host (A and
+     *          AAAA), as strings; [] when it has none. $host is the ASCII, lowercased host without
+     *          its trailing dot. NULL: the DNS, as above.
+     *        - 'ports' (list<int>|null, default NULL): the only ports allowed, e.g. [443]; NULL
+     *          allows 1-65535.
+     *        - 'allowedRanges' (list<string>, default []): addresses and CIDR blocks accepted
+     *          although not public, for internal services of YOUR OWN that are reached by name
+     *          (["10.20.0.0/16"]). Never fill it from user input.
+     * @return array{url: string, scheme: string, host: string, port: int, ips: list<string>, curlResolve: list<string>}
+     *         'url': the URL to request, rebuilt from the checked parts — lowercase scheme and host,
+     *         the port only when it is not the default, no fragment ("https://example.com/a?b=1").
+     *         'scheme': "https" or "http". 'host': the ASCII host, without brackets for IPv6.
+     *         'port': the port to connect to. 'ips': the vetted addresses, canonical, without
+     *         duplicates. 'curlResolve': the CURLOPT_RESOLVE entries that pin 'host':'port' to
+     *         'ips' ("example.com:443:93.184.215.14,[2606:2800:21f:cb07:6820:80da:af6b:8b2c]"); []
+     *         when the host is a literal address, which involves no DNS.
+     *
+     * @throws UnsafeUrlException When the URL is refused; getReason() says why (one of its REASON_*
+     *         constants). Expected for user input: catch it and refuse the URL.
+     * @throws \InvalidArgumentException On a mistake of the caller: an unknown option, an option of
+     *         the wrong type or shape, a resolver that returns something other than an array.
+     */
+    public static function resolvePublicUrl(mixed $url, array $options = []): array {
+        $config = self::ssrfOptions($options);
+
+        if ($url instanceof \Stringable) {
+            $url = (string) $url;   // as the former string parameter took it (outside strict_types)
+        }
+        if (!is_string($url)) {
+            throw new UnsafeUrlException('The URL must be a string; ' . get_debug_type($url) . ' given.', UnsafeUrlException::REASON_SYNTAX);
+        }
+        if (preg_match('#^([A-Za-z][A-Za-z0-9+.\-]*)://([^/?\#]*)(.*)$#sD', $url, $parts) !== 1) {
+            throw new UnsafeUrlException('The URL must be absolute: scheme://host/path.', UnsafeUrlException::REASON_SYNTAX);
+        }
+        [, $scheme, $authority, $rest] = $parts;
+
+        // The rest must be plain ASCII already; the authority may still hold an IDN host, but no
+        // space, control character or backslash, which parsers read differently.
+        if (preg_match('/[^\x21-\x7E]|\\\\/', $rest) === 1 || preg_match('/[\x00-\x20\x7F]|\\\\/', $authority) === 1) {
+            throw new UnsafeUrlException(
+                'The URL must not contain spaces, control characters, backslashes or (outside the host) non-ASCII characters; percent-encode the path and query.',
+                UnsafeUrlException::REASON_SYNTAX
+            );
+        }
+
+        $scheme = strtolower($scheme);
+        $allowedSchemes = $config['allowHttp'] ? ['https', 'http'] : ['https'];
+        if (!in_array($scheme, $allowedSchemes, true)) {
+            throw new UnsafeUrlException(
+                'Only ' . implode(' and ', $allowedSchemes) . ' URLs are allowed.',
+                UnsafeUrlException::REASON_SCHEME
+            );
+        }
+
+        if (str_contains($authority, '@')) {
+            throw new UnsafeUrlException('The URL must not carry credentials (user:password@host).', UnsafeUrlException::REASON_USERINFO);
+        }
+
+        [$host, $isIpv6, $port] = self::splitAuthority($authority, $scheme === 'https' ? 443 : 80);
+        if ($config['ports'] !== null && !in_array($port, $config['ports'], true)) {
+            throw new UnsafeUrlException("Port {$port} is not allowed.", UnsafeUrlException::REASON_PORT);
+        }
+
+        $isLiteral = $isIpv6 || filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false;
+        if ($isLiteral) {
+            $found = [$host];
+        } else {
+            self::checkHostName($host);
+            $found = $config['resolver'] !== null ? ($config['resolver'])($host) : self::resolveHostAddresses($host);
+            if (!is_array($found)) {
+                throw new \InvalidArgumentException(
+                    'HTTP::resolvePublicUrl(): the resolver must return an array of IP addresses, got ' . get_debug_type($found) . '.'
+                );
+            }
+        }
+
+        $ips = [];
+        foreach ($found as $address) {
+            if (!is_string($address) || filter_var($address, FILTER_VALIDATE_IP) === false) {
+                throw new UnsafeUrlException("The host '{$host}' did not resolve to IP addresses.", UnsafeUrlException::REASON_DNS);
+            }
+            $canonical = (string) inet_ntop((string) inet_pton($address));
+            if (!self::isPublicIp($canonical) && !self::isTrustedProxy($canonical, $config['allowedRanges'])) {
+                // The address itself stays out of the message: shown to whoever typed the URL, it
+                // would map internal names to internal addresses.
+                throw new UnsafeUrlException(
+                    $isLiteral
+                        ? 'The URL names an address that is not public.'
+                        : "The host '{$host}' resolves to an address that is not public.",
+                    UnsafeUrlException::REASON_ADDRESS
+                );
+            }
+            $ips[$canonical] = true;
+        }
+        if ($ips === []) {
+            throw new UnsafeUrlException("The host '{$host}' could not be resolved.", UnsafeUrlException::REASON_DNS);
+        }
+        $ips = array_keys($ips);
+        // array_keys() turns a numeric-looking key into an int; no IP is one, but be explicit.
+        $ips = array_map('strval', $ips);
+
+        $fragment = strpos($rest, '#');
+        if ($fragment !== false) {
+            $rest = substr($rest, 0, $fragment);
+        }
+        if ($rest === '' || $rest[0] === '?') {
+            $rest = '/' . $rest;
+        }
+        $defaultPort = $scheme === 'https' ? 443 : 80;
+        $urlHost = $isIpv6 ? '[' . $host . ']' : $host;
+
+        $curlResolve = [];
+        if (!$isLiteral) {
+            $pinned = array_map(static fn (string $ip): string => str_contains($ip, ':') ? '[' . $ip . ']' : $ip, $ips);
+            $curlResolve[] = $host . ':' . $port . ':' . implode(',', $pinned);
+        }
+
+        return [
+            'url'         => $scheme . '://' . $urlHost . ($port !== $defaultPort ? ':' . $port : '') . $rest,
+            'scheme'      => $scheme,
+            'host'        => $host,
+            'port'        => $port,
+            'ips'         => $ips,
+            'curlResolve' => $curlResolve,
+        ];
+    }
+
+    /**
+     * The options of resolvePublicUrl(), validated and with their defaults.
+     *
+     * @return array{allowHttp: bool, resolver: callable|null, ports: list<int>|null, allowedRanges: list<string>}
+     * @throws \InvalidArgumentException On an unknown option or a value of the wrong type or shape.
+     */
+    private static function ssrfOptions(array $options): array {
+        $unknown = array_diff(array_map('strval', array_keys($options)), self::SSRF_OPTIONS);
+        if ($unknown !== []) {
+            throw new \InvalidArgumentException(
+                'HTTP: unknown SSRF guard option(s) "' . implode('", "', $unknown) . '". Accepted: ' . implode(', ', self::SSRF_OPTIONS) . '.'
+            );
+        }
+
+        $allowHttp = $options['allowHttp'] ?? false;
+        if (!is_bool($allowHttp)) {
+            throw new \InvalidArgumentException('HTTP: the SSRF guard option "allowHttp" must be a bool.');
+        }
+
+        $resolver = $options['resolver'] ?? null;
+        if ($resolver !== null && !is_callable($resolver)) {
+            throw new \InvalidArgumentException('HTTP: the SSRF guard option "resolver" must be a callable.');
+        }
+
+        $ports = $options['ports'] ?? null;
+        if ($ports !== null) {
+            if (!is_array($ports) || $ports === []) {
+                throw new \InvalidArgumentException('HTTP: the SSRF guard option "ports" must be a non-empty list of ports, or NULL.');
+            }
+            foreach ($ports as $allowed) {
+                if (!is_int($allowed) || $allowed < 1 || $allowed > 65535) {
+                    throw new \InvalidArgumentException('HTTP: every SSRF guard "ports" entry must be an int from 1 to 65535.');
+                }
+            }
+            $ports = array_values($ports);
+        }
+
+        $ranges = $options['allowedRanges'] ?? [];
+        if (!is_array($ranges)) {
+            throw new \InvalidArgumentException('HTTP: the SSRF guard option "allowedRanges" must be a list of addresses and CIDR blocks.');
+        }
+        foreach ($ranges as $range) {
+            // A range is well-formed exactly when its own network address is inside it.
+            if (!is_string($range) || !self::ipInRange(explode('/', $range, 2)[0], $range)) {
+                throw new \InvalidArgumentException(
+                    'HTTP: every SSRF guard "allowedRanges" entry must be an IP address or a CIDR block, got '
+                    . (is_string($range) ? "'" . addcslashes($range, "\0..\37\177") . "'" : get_debug_type($range)) . '.'
+                );
+            }
+        }
+
+        return ['allowHttp' => $allowHttp, 'resolver' => $resolver, 'ports' => $ports, 'allowedRanges' => array_values($ranges)];
+    }
+
+    /**
+     * The host and port of a URL authority that holds no userinfo.
+     *
+     * @return array{0: string, 1: bool, 2: int} The host (ASCII, lowercased, without a trailing dot;
+     *         an IPv6 literal canonical and without brackets), whether it is an IPv6 literal, and
+     *         the port.
+     * @throws UnsafeUrlException On a malformed host or port.
+     */
+    private static function splitAuthority(string $authority, int $defaultPort): array {
+        $portText = null;
+        if (str_starts_with($authority, '[')) {
+            if (preg_match('/^\[([0-9A-Fa-f:.]+)\](?::(.*))?$/sD', $authority, $match) !== 1
+                || filter_var($match[1], FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) === false
+            ) {
+                throw new UnsafeUrlException('The host is not a valid IPv6 literal (zones are not accepted).', UnsafeUrlException::REASON_HOST);
+            }
+            $host = (string) inet_ntop((string) inet_pton($match[1]));
+            $isIpv6 = true;
+            $portText = $match[2] ?? null;
+        } else {
+            $colon = strrpos($authority, ':');
+            $host = $colon === false ? $authority : substr($authority, 0, $colon);
+            $portText = $colon === false ? null : substr($authority, $colon + 1);
+            if (str_contains($host, ':') || str_contains($host, '[') || str_contains($host, ']')) {
+                throw new UnsafeUrlException('The host is not valid (an IPv6 address must be in brackets).', UnsafeUrlException::REASON_HOST);
+            }
+            $isIpv6 = false;
+
+            if (preg_match('/[^\x21-\x7E]/', $host) === 1) {
+                if (!function_exists('idn_to_ascii')) {
+                    throw new UnsafeUrlException('An internationalized host needs ext-intl; pass it in punycode (xn--...).', UnsafeUrlException::REASON_HOST);
+                }
+                $ascii = idn_to_ascii($host, IDNA_DEFAULT, INTL_IDNA_VARIANT_UTS46);
+                if (!is_string($ascii) || $ascii === '' || preg_match('/[^\x21-\x7E]/', $ascii) === 1) {
+                    throw new UnsafeUrlException('The internationalized host is not valid.', UnsafeUrlException::REASON_HOST);
+                }
+                $host = $ascii;
+            }
+
+            $host = strtolower($host);
+            if (str_ends_with($host, '.')) {
+                $host = substr($host, 0, -1);
+            }
+            if ($host === '') {
+                throw new UnsafeUrlException('The URL has no host.', UnsafeUrlException::REASON_HOST);
+            }
+        }
+
+        if ($portText === null) {
+            return [$host, $isIpv6, $defaultPort];
+        }
+        if ($portText === '' || strlen($portText) > 5 || !ctype_digit($portText) || (int) $portText < 1 || (int) $portText > 65535) {
+            throw new UnsafeUrlException('The port must be a number from 1 to 65535.', UnsafeUrlException::REASON_PORT);
+        }
+
+        return [$host, $isIpv6, (int) $portText];
+    }
+
+    /**
+     * Refuses a host NAME that must not be resolved: a numeric form some parser reads as an IPv4
+     * address, a name that is not LDH, and the localhost names.
+     *
+     * @param string $host ASCII, lowercased, without a trailing dot, not a dotted-quad IPv4 address.
+     * @throws UnsafeUrlException
+     */
+    private static function checkHostName(string $host): void {
+        $labels = explode('.', $host);
+        $last = $labels[count($labels) - 1];
+        // The WHATWG "ends in a number" rule: such a host is parsed as an IPv4 address, in decimal,
+        // octal or hex, whole or in parts — and no top-level domain is numeric.
+        if ($last !== '' && (ctype_digit($last) || preg_match('/^0x[0-9a-f]*$/D', $last) === 1)) {
+            throw new UnsafeUrlException(
+                'A numeric host must be a dotted-quad IPv4 address (forms such as 2130706433 or 0x7f.1 are read as addresses).',
+                UnsafeUrlException::REASON_HOST
+            );
+        }
+
+        if (strlen($host) > 253) {
+            throw new UnsafeUrlException('The host is longer than 253 characters.', UnsafeUrlException::REASON_HOST);
+        }
+        foreach ($labels as $label) {
+            $length = strlen($label);
+            if ($length === 0 || $length > 63 || $label[0] === '-' || $label[$length - 1] === '-'
+                || strspn($label, 'abcdefghijklmnopqrstuvwxyz0123456789-_') !== $length
+            ) {
+                throw new UnsafeUrlException("The host '{$host}' is not a valid host name.", UnsafeUrlException::REASON_HOST);
+            }
+        }
+
+        if ($host === 'localhost' || str_ends_with($host, '.localhost')) {
+            throw new UnsafeUrlException('localhost names are refused.', UnsafeUrlException::REASON_HOST);
+        }
+    }
+
+    /**
+     * The default resolver of resolvePublicUrl(): the A and AAAA records of the absolute name.
+     *
+     * @return list<string>
+     */
+    private static function resolveHostAddresses(string $host): array {
+        if (!function_exists('dns_get_record')) {
+            return [];
+        }
+
+        $ips = [];
+        foreach ([DNS_A => ['A', 'ip'], DNS_AAAA => ['AAAA', 'ipv6']] as $type => [$name, $field]) {
+            // The final dot makes the name absolute: the resolver must not try it inside its own
+            // search domains.
+            $records = @dns_get_record($host . '.', $type);
+            foreach (is_array($records) ? $records : [] as $record) {
+                if (($record['type'] ?? null) === $name && is_string($record[$field] ?? null)) {
+                    $ips[] = $record[$field];
+                }
+            }
+        }
+
+        return $ips;
     }
 
     /** An address as 16 bytes, IPv4 mapped into ::ffff:0:0/96; NULL for anything else. */

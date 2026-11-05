@@ -7,6 +7,7 @@ use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\TestCase;
 use VD\PHPHelper\DateTime;
 use VD\PHPHelper\Parser;
+use VD\PHPHelper\PwnedPasswordLookupException;
 use VD\PHPHelper\Validator;
 
 /**
@@ -538,6 +539,394 @@ final class ValidatorTest extends TestCase {
         );
         $this->assertTrue(Validator::validatePassword('ÉAaaa123!'));
     }
+
+    // ------------------------------------------ validatePassword: notEqualTo
+
+    /** The NIST SP 800-63B style policy of the docblock, without its blocklist. */
+    private const NIST_RULES = [
+        'minLength' => 15, 'maxLength' => 128,
+        'minLowercase' => 0, 'minUppercase' => 0, 'minDigits' => 0, 'minSpecialChars' => 0,
+    ];
+
+    public function testValidatePasswordNistStylePolicyCountsOnlyTheLength(): void {
+        $this->assertTrue(Validator::validatePassword(str_repeat('a', 15), self::NIST_RULES), 'no composition rule');
+        $this->assertTrue(Validator::validatePassword('correct horse battery', self::NIST_RULES), 'spaces count');
+        $this->assertTrue(Validator::validatePassword(str_repeat('é', 128), self::NIST_RULES), 'characters, not bytes');
+        $this->assertFalse(Validator::validatePassword(str_repeat('a', 14), self::NIST_RULES));
+        $this->assertFalse(Validator::validatePassword(str_repeat('a', 129), self::NIST_RULES));
+    }
+
+    public function testValidatePasswordRefusesAPasswordEqualToAContextValue(): void {
+        $rules = self::NIST_RULES + ['notEqualTo' => ['ana.silva@example.com', 'ana.silva.official', null, '']];
+
+        $this->assertFalse(Validator::validatePassword('ana.silva@example.com', $rules));
+        $this->assertFalse(Validator::validatePassword('ana.silva.official', $rules));
+        $this->assertFalse(Validator::validatePassword('ANA.SILVA@EXAMPLE.COM', $rules), 'case is ignored');
+        $this->assertFalse(Validator::validatePassword('Ana.Silva.Official', $rules));
+        $this->assertTrue(Validator::validatePassword('ana.silva@example.com!', $rules), 'equality, not containment');
+        $this->assertTrue(Validator::validatePassword(' ana.silva.official', $rules), 'nothing is trimmed');
+        $this->assertTrue(Validator::validatePassword('a different passphrase', $rules));
+    }
+
+    /** Case folding is Unicode's, not ASCII's: mb_strtolower() alone would miss "ß" against "SS". */
+    public function testValidatePasswordComparesContextValuesWithFullCaseFolding(): void {
+        $rules = self::NIST_RULES + ['notEqualTo' => ['João da Silva Ltda', 'straße-straße-straße']];
+
+        $this->assertFalse(Validator::validatePassword('JOÃO DA SILVA LTDA', $rules));
+        $this->assertFalse(Validator::validatePassword('joão da silva ltda', $rules));
+        $this->assertFalse(Validator::validatePassword('STRASSE-STRASSE-STRASSE', $rules));
+        $this->assertTrue(Validator::validatePassword('JOAO DA SILVA LTDA', $rules), 'an accent is a different letter');
+    }
+
+    #[RequiresPhpExtension('intl')]
+    public function testValidatePasswordComparesContextValuesAfterNfkc(): void {
+        $rules = self::NIST_RULES + ['notEqualTo' => ['johnsmith-example', "caf\u{00E9}-caf\u{00E9}-caf\u{00E9}"]];
+
+        $fullwidth = "\u{FF4A}\u{FF4F}\u{FF48}\u{FF4E}\u{FF53}\u{FF4D}\u{FF49}\u{FF54}\u{FF48}-\u{FF45}\u{FF58}\u{FF41}\u{FF4D}\u{FF50}\u{FF4C}\u{FF45}";
+        $this->assertFalse(Validator::validatePassword($fullwidth, $rules), 'fullwidth letters are the same word');
+        $this->assertFalse(Validator::validatePassword("cafe\u{0301}-cafe\u{0301}-cafe\u{0301}", $rules), 'a decomposed accent is the same letter');
+    }
+
+    public function testValidatePasswordSkipsAContextValueThatIsNotUtf8(): void {
+        $this->assertTrue(Validator::validatePassword('a long enough passphrase', self::NIST_RULES + ['notEqualTo' => ["\xFF\xFE"]]));
+    }
+
+    public function testValidatePasswordNotEqualToKeepsTheOtherRulesAndDefaults(): void {
+        $this->assertTrue(Validator::validatePassword('Abc123!x', ['notEqualTo' => []]), 'an empty list changes nothing');
+        $this->assertTrue(Validator::validatePassword('Abc123!x', ['notEqualTo' => null]), 'null is omitted');
+        $this->assertFalse(Validator::validatePassword('abc123!x', ['notEqualTo' => ['other']]), 'the default minUppercase still applies');
+        $this->assertFalse(Validator::validatePassword('Abc123!x', ['notEqualTo' => ['ABC123!X']]));
+    }
+
+    /** @return array<string, array{0: mixed}> */
+    public static function providerInvalidNotEqualTo(): array {
+        return [
+            'a string'           => ['ana@example.com'],
+            'an int'             => [42],
+            'an int inside'      => [['ana', 42]],
+            'an array inside'    => [['ana', ['nested']]],
+            'an object inside'   => [[new \stdClass()]],
+            'a bool inside'      => [[true]],
+        ];
+    }
+
+    #[DataProvider('providerInvalidNotEqualTo')]
+    public function testValidatePasswordThrowsOnAMalformedNotEqualToWhateverThePassword(mixed $value): void {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('notEqualTo');
+
+        Validator::validatePassword(null, ['notEqualTo' => $value]);
+    }
+
+    /**
+     * The NIST example of the docblock, as corrected, run on whatever the e-mail field of a form
+     * holds before it is validated. An address without "@" makes strstr() return FALSE, which
+     * "?: null" turns into a skipped entry; regression (second review, R04): a missing field (NULL)
+     * raised a deprecation in strstr() — an \ErrorException under the usual strict error handlers,
+     * installed here — and "email[]=" (an array) a \TypeError, both before validatePassword() ran.
+     * The is_string() guards skip them. The policy answers TRUE or FALSE in every case.
+     */
+    public function testValidatePasswordNistExampleAnswersWhateverTheEmailFieldHolds(): void {
+        $policy = static function (string $password, mixed $email, ?string $username): bool {
+            return Validator::validatePassword($password, [
+                'minLength' => 15, 'maxLength' => 128,
+                'minLowercase' => 0, 'minUppercase' => 0, 'minDigits' => 0, 'minSpecialChars' => 0,
+                'notEqualTo' => [
+                    is_string($email) ? $email : null,
+                    is_string($email) ? (strstr($email, '@', true) ?: null) : null,
+                    $username, 'Example Corp',
+                ],
+            ]);
+        };
+
+        set_error_handler(static function (int $severity, string $message, string $file, int $line): bool {
+            throw new \ErrorException($message, 0, $severity, $file, $line);
+        });
+        try {
+            $this->assertTrue($policy('a long enough passphrase here', 'ana.silva', 'ana'));
+            $this->assertFalse($policy('ana.silva.without.domain', 'ana.silva.without.domain', 'ana'), 'the e-mail itself is still refused');
+            $this->assertFalse($policy('ANA.SILVA.WITHOUT.DOMAIN', 'ana.silva.without.domain', null));
+            $this->assertTrue($policy('a long enough passphrase here', '@example.com', 'ana'), 'an empty local part');
+            $this->assertFalse($policy('ana.silva.official', 'ana.silva.official@example.com', null), 'with "@", the local part is refused');
+
+            $post = ['email' => ['ana.silva@example.com']];   // what PHP builds from "email[]=..."
+            $this->assertTrue($policy('a long enough passphrase here', $post['missing'] ?? null, 'ana'), 'a missing field');
+            $this->assertTrue($policy('a long enough passphrase here', $post['email'], 'ana'), 'an array');
+            $this->assertTrue($policy('a long enough passphrase here', [], 'ana'), 'an empty array');
+            $this->assertFalse($policy('ana.silva.official', null, 'ana.silva.official'), 'the other entries still count');
+            $this->assertFalse($policy('Ana.Silva.Official', ['x'], 'ana.silva.official'));
+        } finally {
+            restore_error_handler();
+        }
+    }
+
+    /** The fix is in the example, not in the rule: FALSE is still a caller's mistake and throws. */
+    public function testValidatePasswordNotEqualToStillThrowsOnFalse(): void {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('got bool at index 1');
+
+        Validator::validatePassword('a long enough passphrase here', self::NIST_RULES + [
+            'notEqualTo' => ['ana.silva', strstr('ana.silva', '@', true), 'ana'],
+        ]);
+    }
+
+    public function testValidatePasswordListsNotEqualToAmongTheAcceptedRules(): void {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('notEqualTo.');
+
+        Validator::validatePassword('Abc123!x', ['notEqualsTo' => ['x']]);
+    }
+
+    // ------------------------------------------------------ isPasswordPwned
+
+    /** SHA-1("password") = 5BAA6 1E4C9B93F3F0682250B6CF8331B7EE68FD8. */
+    private const PWNED_SUFFIX = '1E4C9B93F3F0682250B6CF8331B7EE68FD8';
+
+    /**
+     * A fake range lookup: answers with $body and records the prefixes it was asked for.
+     *
+     * @param list<string> $asked
+     */
+    private static function rangeLookup(string $body, array &$asked = []): callable {
+        return static function (string $prefix) use ($body, &$asked): string {
+            $asked[] = $prefix;
+
+            return $body;
+        };
+    }
+
+    /** A plausible padded range: other suffixes, a few padding entries, then $lines. */
+    private static function rangeBody(string ...$lines): string {
+        return implode("\r\n", array_merge([
+            '0018A45C4D1DEF81644B54AB7F969B88D65:10',
+            '00D4F6E8FA6EECAD2A3AA415EEC418D38EC:2',
+            'FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:0',
+        ], $lines, ['011053FD0102E94D6AE2F8B83D76FAF94F6:1']));
+    }
+
+    /** Only the 5-character prefix leaves; the match is made locally. */
+    public function testIsPasswordPwnedSendsOnlyTheHashPrefix(): void {
+        $asked = [];
+        $this->assertTrue(Validator::isPasswordPwned('password', self::rangeLookup(self::rangeBody(self::PWNED_SUFFIX . ':9659365'), $asked)));
+        $this->assertSame(['5BAA6'], $asked);
+    }
+
+    public function testIsPasswordPwnedHashesTheExactUtf8Bytes(): void {
+        $password = "senha çã 2026\u{1F600}";
+        $hash = strtoupper(sha1($password));
+        $asked = [];
+
+        $this->assertTrue(Validator::isPasswordPwned($password, self::rangeLookup(substr($hash, 5) . ':3', $asked)));
+        $this->assertSame([substr($hash, 0, 5)], $asked);
+        $this->assertFalse(Validator::isPasswordPwned(" {$password}", self::rangeLookup(substr($hash, 5) . ':3')), 'nothing is trimmed');
+    }
+
+    public function testIsPasswordPwnedIsFalseForASuffixNotInTheRange(): void {
+        $this->assertFalse(Validator::isPasswordPwned('password', self::rangeLookup(self::rangeBody())));
+    }
+
+    /** "Add-Padding: true" adds entries with a count of 0: they are not breaches. */
+    public function testIsPasswordPwnedIgnoresPaddingEntries(): void {
+        $this->assertFalse(Validator::isPasswordPwned('password', self::rangeLookup(self::rangeBody(self::PWNED_SUFFIX . ':0'))));
+        $this->assertTrue(
+            Validator::isPasswordPwned('password', self::rangeLookup(self::rangeBody(self::PWNED_SUFFIX . ':0', self::PWNED_SUFFIX . ':4'))),
+            'a real entry wins over a padding one'
+        );
+    }
+
+    public function testIsPasswordPwnedHonoursMinCountAtItsBoundary(): void {
+        $lookup = self::rangeLookup(self::rangeBody(self::PWNED_SUFFIX . ':5'));
+
+        $this->assertTrue(Validator::isPasswordPwned('password', $lookup, 1));
+        $this->assertTrue(Validator::isPasswordPwned('password', $lookup, 5));
+        $this->assertFalse(Validator::isPasswordPwned('password', $lookup, 6));
+    }
+
+    public function testIsPasswordPwnedReadsLowercaseLfAndABomAndAHugeCount(): void {
+        $this->assertTrue(Validator::isPasswordPwned('password', self::rangeLookup(strtolower(self::PWNED_SUFFIX) . ":2\n")));
+        $this->assertTrue(Validator::isPasswordPwned('password', self::rangeLookup("\xEF\xBB\xBF" . self::PWNED_SUFFIX . ":2\r\n\r\n")));
+        $this->assertTrue(Validator::isPasswordPwned('password', self::rangeLookup(self::PWNED_SUFFIX . ':99999999999999999999'), PHP_INT_MAX));
+    }
+
+    /**
+     * A count is read by its value, not by the length of its digits: a zero-padded count (a local
+     * copy of the corpus with fixed-width counts) used to read as PHP_INT_MAX, so a padding entry
+     * made the password pwned and $minCount was bypassed.
+     */
+    public function testIsPasswordPwnedReadsAZeroPaddedCountByItsValue(): void {
+        $count = static fn (string $digits, int $minCount = 1): bool
+            => Validator::isPasswordPwned('password', self::rangeLookup(self::rangeBody(self::PWNED_SUFFIX . ':' . $digits)), $minCount);
+
+        // A zero-padded zero is a padding entry.
+        $this->assertFalse($count('0000000000000000000'));
+        $this->assertFalse($count('00000000000000000000'));
+        $this->assertFalse($count('00'));
+
+        // A zero-padded small count is that count.
+        $this->assertFalse($count('00000000000000000002', 1000));
+        $this->assertTrue($count('00000000000000000002', 2));
+        $this->assertFalse($count('00000000000000000002', 3));
+        $this->assertTrue($count('0000000000000000001'));
+        $this->assertFalse($count('00000000000000001000', 1001));
+
+        // A normal count.
+        $this->assertTrue($count('1000', 1000));
+        $this->assertFalse($count('999', 1000));
+
+        // A genuinely huge count is at least PHP_INT_MAX; at PHP_INT_MAX itself the value is exact.
+        $this->assertTrue($count('99999999999999999999', PHP_INT_MAX));
+        $this->assertTrue($count('18446744073709551616', PHP_INT_MAX));
+        $this->assertTrue($count((string) PHP_INT_MAX, PHP_INT_MAX));
+        $this->assertTrue($count('0' . PHP_INT_MAX, PHP_INT_MAX));
+        $this->assertFalse($count((string) (PHP_INT_MAX - 1), PHP_INT_MAX));
+        $this->assertFalse($count('1000000000000000000', PHP_INT_MAX), '19 digits, far below PHP_INT_MAX');
+    }
+
+    /** @return array<string, array{0: string}> */
+    public static function providerNotARangeResponse(): array {
+        return [
+            'empty'                => [''],
+            'only line breaks'     => ["\r\n\r\n"],
+            'an html page'         => ['<!DOCTYPE html><html><body>Please log in to the Wi-Fi</body></html>'],
+            'json'                 => ['{"error":"rate limited"}'],
+            'short suffix'         => ['1E4C9B93F3F0682250B6CF8331B7EE68FD:5'],
+            'long suffix'          => [self::PWNED_SUFFIX . 'A:5'],
+            'negative count'       => [self::PWNED_SUFFIX . ':-1'],
+            'decimal count'        => [self::PWNED_SUFFIX . ':1.5'],
+            'no count'             => [self::PWNED_SUFFIX . ':'],
+            'extra field'          => [self::PWNED_SUFFIX . ':5:1'],
+            'non-hex suffix'       => [str_replace('E', 'G', self::PWNED_SUFFIX) . ':5'],
+            'a good line, then garbage' => [self::PWNED_SUFFIX . ":5\r\nnot a range line"],
+            'count too long'       => [self::PWNED_SUFFIX . ':' . str_repeat('9', 21)],
+        ];
+    }
+
+    /** A body that is not a range response must never read as "not pwned". */
+    #[DataProvider('providerNotARangeResponse')]
+    public function testIsPasswordPwnedThrowsOnABodyThatIsNotARangeResponse(string $body): void {
+        $this->expectException(PwnedPasswordLookupException::class);
+
+        Validator::isPasswordPwned('password', self::rangeLookup($body));
+    }
+
+    public function testIsPasswordPwnedRefusesAMinCountBelowOneBeforeAnyLookup(): void {
+        $asked = [];
+        foreach ([0, -1, PHP_INT_MIN] as $minCount) {
+            try {
+                Validator::isPasswordPwned('password', self::rangeLookup('x', $asked), $minCount);
+                $this->fail("accepted \$minCount {$minCount}");
+            } catch (\InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+        $this->assertSame([], $asked, 'nothing was looked up');
+    }
+
+    public function testIsPasswordPwnedRefusesALookupThatReturnsNoString(): void {
+        $this->expectException(\InvalidArgumentException::class);
+
+        Validator::isPasswordPwned('password', static fn (string $prefix) => null);
+    }
+
+    public function testIsPasswordPwnedLetsTheLookupsOwnExceptionThrough(): void {
+        $failure = new PwnedPasswordLookupException('offline mirror missing', 0);
+
+        try {
+            Validator::isPasswordPwned('password', static function (string $prefix) use ($failure): string {
+                throw $failure;
+            });
+            $this->fail('no exception');
+        } catch (PwnedPasswordLookupException $e) {
+            $this->assertSame($failure, $e);
+        }
+    }
+
+    /** The password must not show up in a stack trace. */
+    public function testIsPasswordPwnedMarksThePasswordAsSensitive(): void {
+        foreach (['isPasswordPwned', 'validatePassword'] as $method) {
+            $parameter = (new \ReflectionMethod(Validator::class, $method))->getParameters()[0];
+            $this->assertNotEmpty($parameter->getAttributes(\SensitiveParameter::class), $method);
+        }
+    }
+
+    /**
+     * The attribute is per FRAME: every parameter that carries the password, its hash (prefix or
+     * suffix) or the range body — private helpers and the default lookup included — is marked.
+     */
+    public function testEveryParameterCarryingThePasswordOrItsHashIsSensitive(): void {
+        $expected = [
+            'isPasswordPwned'    => ['password'],
+            'pwnedRangeCount'    => ['body', 'suffix'],
+            'fetchPwnedRange'    => ['prefix'],
+            'validatePassword'   => ['password'],
+            'foldForComparison'  => ['value'],
+        ];
+
+        foreach ($expected as $method => $names) {
+            $found = [];
+            foreach ((new \ReflectionMethod(Validator::class, $method))->getParameters() as $parameter) {
+                $found[$parameter->getName()] = $parameter->getAttributes(\SensitiveParameter::class) !== [];
+            }
+            foreach ($names as $name) {
+                $this->assertArrayHasKey($name, $found, "Validator::{$method}() has no parameter \${$name}");
+                $this->assertTrue($found[$name], "Validator::{$method}(\${$name}) must be #[\\SensitiveParameter]");
+            }
+        }
+    }
+
+    /**
+     * A body that is not a range response (a captive portal's page, a proxy's error page) throws
+     * from the private pwnedRangeCount($body, $suffix). $suffix is 35 of the 40 hex characters of
+     * the password's unsalted SHA-1 — enough to test guesses offline — and it used to sit in that
+     * frame's arguments: in (string) $e, in getTrace(), in every error tracker that records them.
+     */
+    public function testIsPasswordPwnedKeepsTheHashOutOfExceptionTraces(): void {
+        $password = 'Correct-Horse-Battery-9';
+        $hash = strtoupper(sha1($password));
+        $suffix = substr($hash, 5);
+        $portal = '<html><body>Please log in to the Wi-Fi</body></html>';
+        $bodies = [
+            'an html page'                => $portal,
+            'a bad line after a good one' => "{$suffix}:5\r\n" . $portal,
+            'a body holding the suffix'   => "{$suffix}:5:extra",
+            'no line at all'              => "\r\n\r\n",
+        ];
+
+        // A lookup that captures nothing, as a real one (it fetches the body): print_r() of a
+        // closure lists the variables it captured, so rangeLookup()'s "use ($body)" would put the
+        // body in the trace through the caller's own closure, not through this library.
+        $lookup = static fn (string $prefix): string => self::$tracedBody;
+
+        // The PHP default, and php.ini-development's; php.ini-production turns it on.
+        $previous = ini_set('zend.exception_ignore_args', '0');
+        try {
+            foreach ($bodies as $name => $body) {
+                self::$tracedBody = $body;
+                try {
+                    Validator::isPasswordPwned($password, $lookup, 424242);
+                    $this->fail("{$name}: no exception");
+                } catch (PwnedPasswordLookupException $e) {
+                    $logged = (string) $e . "\n" . print_r($e->getTrace(), true);
+
+                    // Control: the trace does record arguments (the non-sensitive $minCount).
+                    $this->assertStringContainsString('424242', $logged, "{$name}: control");
+                    foreach ([$suffix, strtolower($suffix), substr($suffix, 0, 15), substr($suffix, -15), $hash, $password] as $secret) {
+                        $this->assertStringNotContainsString($secret, $logged, "{$name}: the trace carries the password or its hash");
+                    }
+                    $this->assertStringNotContainsString('Wi-Fi', $logged, "{$name}: the trace carries the body");
+                    $this->assertStringNotContainsString(substr($suffix, 0, 8), $e->getMessage(), "{$name}: the message");
+                }
+            }
+        } finally {
+            self::$tracedBody = '';
+            if ($previous !== false) {
+                ini_set('zend.exception_ignore_args', $previous);
+            }
+        }
+    }
+
+    /** The body testIsPasswordPwnedKeepsTheHashOutOfExceptionTraces() has its lookup return. */
+    private static string $tracedBody = '';
 
     // ---------------------------------------------------------- validateJson
 

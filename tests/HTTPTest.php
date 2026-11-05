@@ -5,6 +5,7 @@ namespace VD\PHPHelper\Tests;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use VD\PHPHelper\HTTP;
+use VD\PHPHelper\UnsafeUrlException;
 
 /**
  * Contract tests for VD\PHPHelper\HTTP.
@@ -1448,6 +1449,569 @@ final class HTTPTest extends TestCase
     public function testIpInRange(string $ip, string $range, bool $expected): void
     {
         self::assertSame($expected, HTTP::ipInRange($ip, $range));
+    }
+
+    // ------------------------------------------------------------------ isPublicIp
+
+    /** @return array<string, array{0: string, 1: bool}> */
+    public static function publicIpCases(): array
+    {
+        return [
+            // public
+            'ipv4 public'                       => ['8.8.8.8', true],
+            'ipv4 public, just past 10/8'       => ['11.0.0.0', true],
+            'ipv4 public, just past 172.16/12'  => ['172.32.0.0', true],
+            'ipv4 public, just before 172.16'   => ['172.15.255.255', true],
+            'ipv4 public, just past 100.64/10'  => ['100.128.0.0', true],
+            'ipv4 public, just past 198.18/15'  => ['198.20.0.0', true],
+            'ipv4 public, 192.0.1/24'           => ['192.0.1.1', true],
+            'ipv4 public, last before 224/4'    => ['223.255.255.255', true],
+            'ipv6 public'                       => ['2606:4700:4700::1111', true],
+            'ipv6 public, uppercase'            => ['2606:4700:4700:0:0:0:0:1111', true],
+            'ipv4-mapped public'                => ['::ffff:8.8.8.8', true],
+            'nat64 of a public ipv4'            => ['64:ff9b::808:808', true],
+            '6to4 of a public ipv4'             => ['2002:808:808::1', true],
+            // IPv4 special-purpose
+            'unspecified'                       => ['0.0.0.0', false],
+            'this network'                      => ['0.255.255.255', false],
+            'private 10/8'                      => ['10.0.0.1', false],
+            'private 10/8, last'                => ['10.255.255.255', false],
+            'cgnat first'                       => ['100.64.0.0', false],
+            'cgnat last'                        => ['100.127.255.255', false],
+            'loopback'                          => ['127.0.0.1', false],
+            'loopback, other'                   => ['127.255.255.254', false],
+            'link-local, cloud metadata'        => ['169.254.169.254', false],
+            'private 172.16/12 first'           => ['172.16.0.0', false],
+            'private 172.16/12 last'            => ['172.31.255.255', false],
+            'ietf 192.0.0/24'                   => ['192.0.0.9', false],
+            'documentation test-net-1'          => ['192.0.2.1', false],
+            'deprecated 6to4 relay'             => ['192.88.99.1', false],
+            'private 192.168/16'                => ['192.168.1.1', false],
+            'benchmarking first'                => ['198.18.0.0', false],
+            'benchmarking last'                 => ['198.19.255.255', false],
+            'documentation test-net-2'          => ['198.51.100.7', false],
+            'documentation test-net-3'          => ['203.0.113.9', false],
+            'multicast'                         => ['224.0.0.1', false],
+            'multicast last'                    => ['239.255.255.255', false],
+            'reserved 240/4'                    => ['240.0.0.1', false],
+            'limited broadcast'                 => ['255.255.255.255', false],
+            // IPv6 special-purpose
+            'ipv6 unspecified'                  => ['::', false],
+            'ipv6 loopback'                     => ['::1', false],
+            'ipv6 loopback, long form'          => ['0:0:0:0:0:0:0:1', false],
+            'ipv4-compatible (deprecated)'      => ['::127.0.0.1', false],
+            'ipv4-compatible public'            => ['::8.8.8.8', false],
+            'unique-local, aws metadata'        => ['fd00:ec2::254', false],
+            'unique-local fc00'                 => ['fc00::1', false],
+            'link-local'                        => ['fe80::1', false],
+            'site-local (deprecated)'           => ['fec0::1', false],
+            'multicast ff02'                    => ['ff02::1', false],
+            'discard-only'                      => ['100::1', false],
+            'nat64 local-use'                   => ['64:ff9b:1::1', false],
+            'teredo'                            => ['2001::1', false],
+            'ietf 2001::/23 last block'         => ['2001:1ff::1', false],
+            'documentation 2001:db8'            => ['2001:db8::1', false],
+            'documentation 3fff::/20'           => ['3fff:fff::1', false],
+            'outside 2000::/3'                  => ['4000::1', false],
+            'segment routing 5f00'              => ['5f00::1', false],
+            // embedded IPv4, judged by it
+            'ipv4-mapped loopback'              => ['::ffff:127.0.0.1', false],
+            'ipv4-mapped metadata'              => ['::ffff:169.254.169.254', false],
+            'ipv4-mapped, hex spelling'         => ['::ffff:7f00:1', false],
+            'nat64 of private'                  => ['64:ff9b::a00:1', false],
+            'nat64 of loopback, dotted'         => ['64:ff9b::127.0.0.1', false],
+            '6to4 of loopback'                  => ['2002:7f00:1::', false],
+            '6to4 of private'                   => ['2002:c0a8:101::1', false],
+            // not an address
+            'decimal integer'                   => ['2130706433', false],
+            'hex part'                          => ['0x7f.0.0.1', false],
+            'short form'                        => ['127.1', false],
+            'octal leading zero'                => ['010.0.0.1', false],
+            'brackets'                          => ['[::1]', false],
+            'zone id'                           => ['fe80::1%eth0', false],
+            'with port'                         => ['8.8.8.8:443', false],
+            'leading space'                     => [' 8.8.8.8', false],
+            'trailing newline'                  => ["8.8.8.8\n", false],
+            'hostname'                          => ['localhost', false],
+            'empty'                             => ['', false],
+            'trailing dot'                      => ['8.8.8.8.', false],
+        ];
+    }
+
+    #[DataProvider('publicIpCases')]
+    public function testIsPublicIp(string $ip, bool $expected): void
+    {
+        self::assertSame($expected, HTTP::isPublicIp($ip));
+    }
+
+    // ---------------------------------------------------------- resolvePublicUrl
+
+    /**
+     * A resolver that answers every host with $ips and records what it was asked.
+     *
+     * @param list<string> $ips
+     * @param list<string> $asked
+     * @return array{resolver: callable}
+     */
+    private static function resolvingTo(array $ips, array &$asked = []): array
+    {
+        return ['resolver' => static function (string $host) use ($ips, &$asked): array {
+            $asked[] = $host;
+
+            return $ips;
+        }];
+    }
+
+    public function testResolvePublicUrlReturnsWhatPinsTheConnection(): void
+    {
+        $asked = [];
+        $target = HTTP::resolvePublicUrl(
+            'HTTPS://Example.COM.:8443/a/b?c=1&d=%2F#fragment',
+            self::resolvingTo(['93.184.216.34', '2606:2800:220:1:248:1893:25c8:1946', '93.184.216.34'], $asked)
+        );
+
+        self::assertSame(['example.com'], $asked, 'the resolver gets the canonical ASCII host, without the trailing dot');
+        self::assertSame([
+            'url'         => 'https://example.com:8443/a/b?c=1&d=%2F',
+            'scheme'      => 'https',
+            'host'        => 'example.com',
+            'port'        => 8443,
+            'ips'         => ['93.184.216.34', '2606:2800:220:1:248:1893:25c8:1946'],
+            'curlResolve' => ['example.com:8443:93.184.216.34,[2606:2800:220:1:248:1893:25c8:1946]'],
+        ], $target);
+    }
+
+    public function testResolvePublicUrlDropsTheDefaultPortAndAddsTheRootPath(): void
+    {
+        self::assertSame('https://example.com/', HTTP::resolvePublicUrl('https://example.com:443', self::resolvingTo(['8.8.8.8']))['url']);
+        self::assertSame('https://example.com/?q=1', HTTP::resolvePublicUrl('https://example.com?q=1', self::resolvingTo(['8.8.8.8']))['url']);
+        self::assertSame(
+            'http://example.com:8080/x',
+            HTTP::resolvePublicUrl('http://example.com:8080/x', ['allowHttp' => true] + self::resolvingTo(['8.8.8.8']))['url']
+        );
+    }
+
+    /** A literal address involves no DNS: it is checked as it is, and nothing needs pinning. */
+    public function testResolvePublicUrlChecksALiteralAddressWithoutTheResolver(): void
+    {
+        $asked = [];
+        $v4 = HTTP::resolvePublicUrl('https://8.8.8.8/dns-query', self::resolvingTo(['10.0.0.1'], $asked));
+        $v6 = HTTP::resolvePublicUrl('https://[2606:4700:4700:0:0:0:0:1111]:443/x', self::resolvingTo(['10.0.0.1'], $asked));
+
+        self::assertSame([], $asked);
+        self::assertSame(['https://8.8.8.8/dns-query', ['8.8.8.8'], []], [$v4['url'], $v4['ips'], $v4['curlResolve']]);
+        self::assertSame(['https://[2606:4700:4700::1111]/x', '2606:4700:4700::1111', ['2606:4700:4700::1111']], [$v6['url'], $v6['host'], $v6['ips']]);
+    }
+
+    /** @return array<string, array{0: string, 1: string, 2: list<string>}> URL, expected reason, resolver answer. */
+    public static function refusedUrlCases(): array
+    {
+        $public = ['93.184.216.34'];
+
+        return [
+            // scheme
+            'http by default'                  => ['http://example.com/', 'scheme', $public],
+            'file'                             => ['file:///etc/passwd', 'scheme', $public],
+            'ftp'                              => ['ftp://example.com/x', 'scheme', $public],
+            'gopher'                           => ['gopher://example.com:70/_x', 'scheme', $public],
+            'dict'                             => ['dict://example.com:11211/stat', 'scheme', $public],
+            // syntax
+            'relative'                         => ['/admin', 'syntax', $public],
+            'scheme-relative'                  => ['//example.com/', 'syntax', $public],
+            'no slashes'                       => ['https:example.com', 'syntax', $public],
+            'space in host'                    => ['https://exa mple.com/', 'syntax', $public],
+            'space in path'                    => ['https://example.com/a b', 'syntax', $public],
+            'crlf'                             => ["https://example.com/\r\nHost: evil", 'syntax', $public],
+            'nul'                              => ["https://example.com\0.evil/", 'syntax', $public],
+            'tab in host'                      => ["https://exam\tple.com/", 'syntax', $public],
+            'backslash in authority'           => ['https://evil.example\\@good.example/', 'syntax', $public],
+            'backslash in path'                => ['https://example.com\\..\\x', 'syntax', $public],
+            'non-ascii path'                   => ['https://example.com/café', 'syntax', $public],
+            // userinfo
+            'userinfo'                         => ['https://user:pass@example.com/', 'userinfo', $public],
+            'host-looking userinfo'            => ['https://good.example@127.0.0.1/', 'userinfo', $public],
+            'empty userinfo'                   => ['https://@example.com/', 'userinfo', $public],
+            // host
+            'no host'                          => ['https:///etc/passwd', 'host', $public],
+            'only a port'                      => ['https://:443/', 'host', $public],
+            'localhost'                        => ['https://localhost/', 'host', $public],
+            'localhost, trailing dot'          => ['https://localhost./', 'host', $public],
+            'localhost, uppercase'             => ['https://LOCALHOST/', 'host', $public],
+            'subdomain of localhost'           => ['https://app.localhost/', 'host', $public],
+            'decimal ipv4'                     => ['https://2130706433/', 'host', $public],
+            'hex ipv4'                         => ['https://0x7f000001/', 'host', $public],
+            'hex part'                         => ['https://0x7f.1/', 'host', $public],
+            'short ipv4'                       => ['https://127.1/', 'host', $public],
+            'octal ipv4'                       => ['https://0177.0.0.1/', 'host', $public],
+            'leading zero ipv4'                => ['https://010.0.0.1/', 'host', $public],
+            'numeric last label'               => ['https://example.123/', 'host', $public],
+            'bare 0x'                          => ['https://example.0x/', 'host', $public],
+            'unbracketed ipv6'                 => ['https://::1/', 'host', $public],
+            'ipv6 zone'                        => ['https://[fe80::1%25eth0]/', 'host', $public],
+            'bad ipv6 literal'                 => ['https://[::g]/', 'host', $public],
+            'ipv4 in brackets'                 => ['https://[127.0.0.1]/', 'host', $public],
+            'underscore-free bad label'        => ['https://-example.com/', 'host', $public],
+            'empty label'                      => ['https://a..example.com/', 'host', $public],
+            'two trailing dots'                => ['https://example.com../', 'host', $public],
+            'percent-encoded host'             => ['https://%6c%6f%63%61%6c%68%6f%73%74/', 'host', $public],
+            'label too long'                   => ['https://' . str_repeat('a', 64) . '.com/', 'host', $public],
+            // port
+            'port 0'                           => ['https://example.com:0/', 'port', $public],
+            'port too high'                    => ['https://example.com:65536/', 'port', $public],
+            'empty port'                       => ['https://example.com:/', 'port', $public],
+            'port with sign'                   => ['https://example.com:+443/', 'port', $public],
+            'port not a number'                => ['https://example.com:https/', 'port', $public],
+            // resolved addresses
+            'resolves to loopback'             => ['https://example.com/', 'address', ['127.0.0.1']],
+            'resolves to metadata'             => ['https://example.com/', 'address', ['169.254.169.254']],
+            'resolves to aws ipv6 metadata'    => ['https://example.com/', 'address', ['fd00:ec2::254']],
+            'resolves to mapped loopback'      => ['https://example.com/', 'address', ['::ffff:127.0.0.1']],
+            'resolves to nat64 private'        => ['https://example.com/', 'address', ['64:ff9b::a00:1']],
+            'one private among public'         => ['https://example.com/', 'address', ['93.184.216.34', '2606:4700::1', '10.0.0.7']],
+            'resolves to unspecified'          => ['https://example.com/', 'address', ['0.0.0.0']],
+            'resolves to nothing'              => ['https://example.com/', 'dns', []],
+            'resolver returns a name'          => ['https://example.com/', 'dns', ['localhost']],
+            'resolver returns a short form'    => ['https://example.com/', 'dns', ['127.1']],
+            // literal addresses
+            'literal loopback'                 => ['https://127.0.0.1/', 'address', $public],
+            'literal loopback, trailing dot'   => ['https://127.0.0.1./', 'address', $public],
+            'literal metadata'                 => ['https://169.254.169.254/latest/meta-data/', 'address', $public],
+            'literal ipv6 loopback'            => ['https://[::1]/', 'address', $public],
+            'literal ipv6 mapped'              => ['https://[::ffff:127.0.0.1]/', 'address', $public],
+            'literal ipv6 mapped, hex'         => ['https://[::ffff:7f00:1]:8443/', 'address', $public],
+            'literal unspecified'              => ['https://0.0.0.0/', 'address', $public],
+        ];
+    }
+
+    /** @param list<string> $resolved */
+    #[DataProvider('refusedUrlCases')]
+    public function testResolvePublicUrlRefusesHostileUrls(string $url, string $reason, array $resolved): void
+    {
+        try {
+            HTTP::resolvePublicUrl($url, self::resolvingTo($resolved));
+            self::fail('accepted ' . json_encode($url));
+        } catch (UnsafeUrlException $e) {
+            self::assertSame($reason, $e->getReason(), $e->getMessage());
+        }
+    }
+
+    /** @return array<string, array{0: mixed}> What a client can send instead of a URL string. */
+    public static function nonStringUrlCases(): array
+    {
+        return [
+            'array from url[]='     => [['http://169.254.169.254/']],
+            'null, a missing field' => [null],
+            'empty array'           => [[]],
+            'int'                   => [2130706433],
+            'float'                 => [1.5],
+            'bool'                  => [true],
+            'decoded JSON object'   => [json_decode('{"url":"https://example.com/"}')],
+        ];
+    }
+
+    /**
+     * Regression (second review, R03): the URL was a string parameter, so url[]=… or a missing
+     * field raised a \TypeError, which the documented `catch (UnsafeUrlException)` does not stop.
+     */
+    #[DataProvider('nonStringUrlCases')]
+    public function testResolvePublicUrlRefusesANonStringAsSyntax(mixed $url): void
+    {
+        try {
+            HTTP::resolvePublicUrl($url, self::resolvingTo(['93.184.215.14']));
+            self::fail('accepted ' . get_debug_type($url));
+        } catch (UnsafeUrlException $e) {
+            self::assertSame(UnsafeUrlException::REASON_SYNTAX, $e->getReason());
+            self::assertSame('The URL must be a string; ' . get_debug_type($url) . ' given.', $e->getMessage());
+        }
+    }
+
+    /** The caller's mistakes still come first, and a \Stringable is read as the string parameter read it. */
+    public function testResolvePublicUrlStillChecksItsOptionsAndReadsAStringable(): void
+    {
+        try {
+            HTTP::resolvePublicUrl(null, ['unknown' => true]);
+            self::fail('an unknown option must be refused');
+        } catch (\InvalidArgumentException $e) {
+            self::assertStringContainsString('unknown', $e->getMessage());
+        }
+
+        $uri = new class () implements \Stringable {
+            public function __toString(): string
+            {
+                return 'https://Example.com/a?b=1';
+            }
+        };
+        self::assertSame('https://example.com/a?b=1', HTTP::resolvePublicUrl($uri, self::resolvingTo(['93.184.215.14']))['url']);
+    }
+
+    /** A message shown to whoever typed the URL must not map an internal name to its address. */
+    public function testResolvePublicUrlDoesNotNameTheRefusedAddress(): void
+    {
+        try {
+            HTTP::resolvePublicUrl('https://db.internal.example/', self::resolvingTo(['10.20.30.40']));
+            self::fail('accepted');
+        } catch (UnsafeUrlException $e) {
+            self::assertStringNotContainsString('10.20.30.40', $e->getMessage());
+        }
+    }
+
+    public function testResolvePublicUrlRefusesCredentialsWithoutEchoingThem(): void
+    {
+        try {
+            HTTP::resolvePublicUrl('https://admin:s3cr3t@example.com/', self::resolvingTo(['8.8.8.8']));
+            self::fail('accepted');
+        } catch (UnsafeUrlException $e) {
+            self::assertStringNotContainsString('s3cr3t', $e->getMessage());
+        }
+    }
+
+    #[\PHPUnit\Framework\Attributes\RequiresPhpExtension('intl')]
+    public function testResolvePublicUrlConvertsAnInternationalHostAndChecksTheResult(): void
+    {
+        $asked = [];
+        self::assertSame('https://xn--mnchen-3ya.de/', HTTP::resolvePublicUrl('https://münchen.de/', self::resolvingTo(['8.8.8.8'], $asked))['url']);
+        self::assertSame(['xn--mnchen-3ya.de'], $asked);
+
+        // Fullwidth spellings map to ASCII (UTS #46) before the host rules apply.
+        foreach (['https://ｌｏｃａｌｈｏｓｔ/' => 'host', 'https://１２７.０.０.１/' => 'address'] as $url => $reason) {
+            try {
+                HTTP::resolvePublicUrl($url, self::resolvingTo(['8.8.8.8']));
+                self::fail('accepted ' . $url);
+            } catch (UnsafeUrlException $e) {
+                self::assertSame($reason, $e->getReason());
+            }
+        }
+    }
+
+    public function testResolvePublicUrlHonoursItsOptions(): void
+    {
+        $http = HTTP::resolvePublicUrl('http://example.com/', ['allowHttp' => true] + self::resolvingTo(['8.8.8.8']));
+        self::assertSame(['http', 80], [$http['scheme'], $http['port']]);
+
+        $internal = HTTP::resolvePublicUrl('https://svc.internal.example/', ['allowedRanges' => ['10.20.0.0/16']] + self::resolvingTo(['10.20.1.2']));
+        self::assertSame(['10.20.1.2'], $internal['ips']);
+
+        try {
+            HTTP::resolvePublicUrl('https://svc.internal.example/', ['allowedRanges' => ['10.20.0.0/16']] + self::resolvingTo(['10.21.1.2']));
+            self::fail('an address outside the allowed range passed');
+        } catch (UnsafeUrlException $e) {
+            self::assertSame(UnsafeUrlException::REASON_ADDRESS, $e->getReason());
+        }
+
+        self::assertSame(443, HTTP::resolvePublicUrl('https://example.com/', ['ports' => [443]] + self::resolvingTo(['8.8.8.8']))['port']);
+        try {
+            HTTP::resolvePublicUrl('https://example.com:8443/', ['ports' => [443]] + self::resolvingTo(['8.8.8.8']));
+            self::fail('a port outside the list passed');
+        } catch (UnsafeUrlException $e) {
+            self::assertSame(UnsafeUrlException::REASON_PORT, $e->getReason());
+        }
+    }
+
+    /** @return array<string, array{0: array<string, mixed>}> */
+    public static function invalidGuardOptions(): array
+    {
+        return [
+            'unknown option'          => [['allowHTTP' => true]],
+            'numeric key'             => [[true]],
+            'allowHttp not a bool'    => [['allowHttp' => 1]],
+            'resolver not callable'   => [['resolver' => 'no_such_function_here']],
+            'ports empty'             => [['ports' => []]],
+            'ports not a list of int' => [['ports' => ['443']]],
+            'port out of range'       => [['ports' => [0]]],
+            'ranges not an array'     => [['allowedRanges' => '10.0.0.0/8']],
+            'range not a range'       => [['allowedRanges' => ['intranet']]],
+            'range prefix too long'   => [['allowedRanges' => ['10.0.0.0/33']]],
+            'resolver returns a string' => [['resolver' => static fn (string $host): string => '8.8.8.8']],
+        ];
+    }
+
+    /** @param array<string, mixed> $options */
+    #[DataProvider('invalidGuardOptions')]
+    public function testResolvePublicUrlThrowsOnTheCallersMistakes(array $options): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+
+        HTTP::resolvePublicUrl('https://example.com/', $options);
+    }
+
+    // ------------------------------------------- callWebService: guarded mode
+
+    /** Guard options that pin a made-up name to the loopback fixture, which only an allowlist lets through. */
+    private static function guardToFixture(array &$asked = []): array
+    {
+        return [
+            'allowHttp'     => true,
+            'allowedRanges' => ['127.0.0.1/32'],
+        ] + self::resolvingTo(['127.0.0.1'], $asked);
+    }
+
+    private static function fixturePort(): int
+    {
+        return (int) substr(self::$baseUrl, (int) strrpos(self::$baseUrl, ':') + 1);
+    }
+
+    /**
+     * The name "guarded.example" exists in no DNS (RFC 2606): the request can only reach the
+     * fixture because CURLOPT_RESOLVE pinned it to the vetted address.
+     */
+    public function testGuardedCallConnectsToTheVettedAddressOnly(): void
+    {
+        $asked = [];
+        $raw = HTTP::callWebService(
+            'http://guarded.example:' . self::fixturePort() . '/echo',
+            'GET',
+            ['q' => 'v'],
+            timeout: 5,
+            ssrfGuard: self::guardToFixture($asked)
+        );
+
+        $echo = $this->decodeEcho($raw);
+        self::assertSame(['guarded.example'], $asked, 'resolved once, by the guard');
+        self::assertSame('/echo?q=v', $echo['uri'], 'the query parameters are part of the vetted URL');
+        self::assertSame('guarded.example:' . self::fixturePort(), $echo['headers']['Host'] ?? null);
+    }
+
+    public function testGuardedCallReturnsTheEnvelopeForARefusedUrlWithoutConnecting(): void
+    {
+        $cases = [
+            'loopback literal'     => [self::$baseUrl . '/echo', ['allowHttp' => true]],
+            'http not allowed'     => ['http://guarded.example:' . self::fixturePort() . '/echo', self::resolvingTo(['8.8.8.8'])],
+            'name to loopback'     => ['http://guarded.example:' . self::fixturePort() . '/echo', ['allowHttp' => true] + self::resolvingTo(['127.0.0.1'])],
+            'file scheme'          => ['file:///etc/passwd', []],
+            'credentials'          => ['https://u:p@example.com/', self::resolvingTo(['8.8.8.8'])],
+        ];
+
+        foreach ($cases as $name => [$url, $guard]) {
+            $envelope = $this->decodeEnvelope(HTTP::callWebService($url, timeout: 5, ssrfGuard: $guard));
+            self::assertSame(0, $envelope['cError']['code'], $name);
+            self::assertStringStartsWith('Refused by the SSRF guard: ', $envelope['cError']['msg'], $name);
+            self::assertNull($envelope['response'], $name);
+        }
+    }
+
+    /** A Location is a new URL: guarded mode never follows it, whatever $maxRedirects says. */
+    public function testGuardedCallDoesNotFollowRedirects(): void
+    {
+        $envelope = $this->decodeEnvelope(HTTP::callWebService(
+            'http://guarded.example:' . self::fixturePort() . '/redirect',
+            timeout: 5,
+            maxRedirects: 10,
+            ssrfGuard: self::guardToFixture()
+        ));
+
+        self::assertSame(302, $envelope['cError']['code']);
+        self::assertSame('', $envelope['cError']['msg']);
+    }
+
+    /** A proxy would resolve the name itself; guarded mode uses none, even from the environment. */
+    public function testGuardedCallIgnoresAProxyFromTheEnvironment(): void
+    {
+        $previous = getenv('http_proxy');
+        // Port 9 (discard) on loopback: nothing listens, so a request sent through it fails.
+        putenv('http_proxy=http://127.0.0.1:9');
+
+        try {
+            $unguarded = HTTP::callWebService(self::$baseUrl . '/echo', timeout: 5);
+            $guarded = HTTP::callWebService(
+                'http://guarded.example:' . self::fixturePort() . '/echo',
+                timeout: 5,
+                ssrfGuard: self::guardToFixture()
+            );
+        } finally {
+            putenv($previous === false ? 'http_proxy' : 'http_proxy=' . $previous);
+        }
+
+        self::assertArrayHasKey('cError', (array) json_decode($unguarded, true), 'precondition: without the guard, libcurl uses the proxy of the environment');
+        self::assertSame('/echo', $this->decodeEcho($guarded)['uri']);
+    }
+
+    public function testGuardedCallKeepsTlsVerificationOn(): void
+    {
+        [$process, $pipes, $port] = $this->startSelfSignedTlsServer();
+
+        try {
+            $envelope = $this->decodeEnvelope(HTTP::callWebService(
+                'https://tls.example:' . $port . '/',
+                timeout: 5,
+                ssrfGuard: ['allowedRanges' => ['127.0.0.1']] + self::resolvingTo(['127.0.0.1'])
+            ));
+        } finally {
+            proc_terminate($process);
+            foreach ($pipes as $pipe) {
+                fclose($pipe);
+            }
+            proc_close($process);
+        }
+
+        self::assertSame(0, $envelope['cError']['code']);
+        self::assertMatchesRegularExpression('/certificate|SSL|TLS/i', $envelope['cError']['msg'], 'the self-signed certificate is refused');
+        self::assertNull($envelope['response']);
+    }
+
+    /** @return array<string, array{0: int|null, 1: int|null}> */
+    public static function weakenedTls(): array
+    {
+        return [
+            'peer off'      => [null, 0],
+            'host off'      => [0, null],
+            'host lenient'  => [1, null],
+            // Not weaker (unguarded, they are coerced to 2), but the guard takes NULL or 2 only,
+            // as its docblock says: a value that means nothing to cURL is a caller's mistake.
+            'host 5'        => [5, null],
+            'host 3'        => [3, null],
+            'host negative' => [-1, null],
+        ];
+    }
+
+    #[DataProvider('weakenedTls')]
+    public function testGuardedCallRefusesToWeakenTls(?int $sslHost, ?int $sslPeer): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+
+        HTTP::callWebService('https://example.com/', sslHost: $sslHost, sslPeer: $sslPeer, ssrfGuard: self::resolvingTo(['8.8.8.8']));
+    }
+
+    /**
+     * The other side of the rule above: with the guard, $sslHost NULL or 2 (and any $sslPeer but 0)
+     * passes the TLS check, and the call goes on to the guard itself (here, a refused address, so
+     * nothing is sent). Without the guard, an out-of-range $sslHost is still coerced to 2.
+     */
+    public function testGuardedCallAcceptsOnlyFullTlsVerificationAndTheUnguardedCoercionIsUnchanged(): void
+    {
+        foreach ([[null, null], [2, null], [null, 1], [2, 1], [2, 5]] as [$sslHost, $sslPeer]) {
+            $envelope = $this->decodeEnvelope(HTTP::callWebService(
+                'https://example.com/',
+                timeout: 1,
+                sslHost: $sslHost,
+                sslPeer: $sslPeer,
+                ssrfGuard: self::resolvingTo(['127.0.0.1'])
+            ));
+            $label = var_export($sslHost, true) . '/' . var_export($sslPeer, true);
+            self::assertSame(0, $envelope['cError']['code'], $label);
+            self::assertStringStartsWith('Refused by the SSRF guard: ', $envelope['cError']['msg'], $label);
+        }
+
+        foreach ([5, 3, -1] as $sslHost) {
+            self::assertSame(
+                '/echo',
+                $this->decodeEcho(HTTP::callWebService(self::$baseUrl . '/echo', timeout: 5, sslHost: $sslHost))['uri'],
+                "unguarded, \$sslHost {$sslHost} is coerced to 2 (unused over http) and the call is made"
+            );
+        }
+    }
+
+    public function testGuardedCallThrowsOnAnInvalidGuardOptionBeforeAnything(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+
+        HTTP::callWebService(self::$baseUrl . '/echo', ssrfGuard: ['allowHTTP' => true]);
+    }
+
+    /** Without $ssrfGuard nothing changes: loopback and redirects work as they always did. */
+    public function testWithoutTheGuardTheDefaultBehaviourIsUnchanged(): void
+    {
+        self::assertSame('{"ok":true}', HTTP::callWebService(self::$baseUrl . '/redirect', timeout: 5));
+        self::assertSame('{"ok":true}', HTTP::callWebService(self::$baseUrl . '/redirect', timeout: 5, ssrfGuard: null));
     }
 
     // ----------------------------------------------------------- isSameSiteRequest
