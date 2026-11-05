@@ -17,6 +17,15 @@ class Parser {
         . '\x{200C}-\x{200D}\x{2070}-\x{218F}\x{2C00}-\x{2FEF}\x{3001}-\x{D7FF}\x{F900}-\x{FDCF}\x{FDF0}-\x{FFFD}\x{10000}-\x{EFFFF}';
     private const XML_NAME_CHARS = self::XML_NAME_START_CHARS . '\-.0-9\x{B7}\x{300}-\x{36F}\x{203F}-\x{2040}';
 
+    /** The RFC 4648 section 6 base32 alphabet. */
+    private const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+    /** Nesting limit for canonicalJson(), as for arrayToXml(): deeper is almost always a cycle. */
+    private const CANONICAL_JSON_MAX_DEPTH = 512;
+
+    /** 2^53 - 1 (Number.MAX_SAFE_INTEGER): the largest integer a JavaScript number holds exactly. */
+    private const CANONICAL_JSON_MAX_INT = 9007199254740991;
+
     /**
      * Decodes TEXT-type values (e.g. Unicode escape sequences like í).
      *
@@ -469,6 +478,243 @@ class Parser {
         // base64Decode()'s FALSE into '', making the documented `=== false` guard dead code and
         // letting malformed tokens pass as a "successfully decoded" empty string.
         return self::base64Decode(strtr($input, '._-', '+/='));
+    }
+
+    /**
+     * Encodes bytes in base32 with the RFC 4648 section 6 alphabet (A-Z, 2-7): the encoding of TOTP
+     * secrets (otpauth:// URIs, authenticator apps).
+     *
+     * @param string $bytes Raw bytes; '' gives ''.
+     * @param bool $padding Whether to pad the result with '=' to a multiple of 8 characters. Off by
+     *                      default: authenticator apps and Key URIs use the unpadded form.
+     *
+     * @return string Uppercase base32
+     */
+    public static function base32Encode(#[\SensitiveParameter] string $bytes, bool $padding = false): string {
+        $out = '';
+        $buffer = 0;
+        $bits = 0;
+        $length = strlen($bytes);
+        for ($i = 0; $i < $length; $i++) {
+            $buffer = ($buffer << 8) | ord($bytes[$i]);
+            $bits += 8;
+            while ($bits >= 5) {
+                $bits -= 5;
+                $out .= self::BASE32_ALPHABET[($buffer >> $bits) & 0x1F];
+            }
+            // Only the bits not yet written are kept, so the buffer never grows past 12 bits.
+            $buffer &= (1 << $bits) - 1;
+        }
+        if ($bits > 0) {
+            $out .= self::BASE32_ALPHABET[($buffer << (5 - $bits)) & 0x1F];
+        }
+        if ($padding && strlen($out) % 8 !== 0) {
+            $out .= str_repeat('=', 8 - strlen($out) % 8);
+        }
+
+        return $out;
+    }
+
+    /**
+     * Decodes RFC 4648 section 6 base32, strictly: one byte string has exactly one accepted
+     * spelling apart from letter case and the optional padding.
+     *
+     * - Case-insensitive ('jbswy3dp' and 'JBSWY3DP' are the same).
+     * - Padding is optional; when present it must be exactly what RFC 4648 prescribes (the text a
+     *   multiple of 8 characters, '=' only at the end, as many as the last group needs).
+     * - Whitespace, '-', '0', '1', '8', '9' and every other character outside A-Z / 2-7 are refused:
+     *   strip separators yourself if your input has them.
+     *
+     * @param string $text Base32 text; '' gives ''.
+     *
+     * @throws \InvalidArgumentException For a character outside the alphabet, misplaced or wrong
+     *                                   padding, a length no encoding can have (1, 3 or 6 characters
+     *                                   past a multiple of 8), or non-zero trailing bits (a
+     *                                   non-canonical encoding: two texts would decode to the same
+     *                                   bytes). The message never repeats the input, which is often
+     *                                   a secret.
+     * @return string The raw bytes
+     */
+    public static function base32Decode(#[\SensitiveParameter] string $text): string {
+        if ($text === '') {
+            return '';
+        }
+
+        $data = $text;
+        $padAt = strpos($text, '=');
+        if ($padAt !== false) {
+            $data = substr($text, 0, $padAt);
+            $pad = strlen($text) - $padAt;
+            // The valid data lengths modulo 8 are 2, 4, 5 and 7, padded with 6, 4, 3 and 1 '='.
+            if (strspn($text, '=', $padAt) !== $pad || strlen($text) % 8 !== 0
+                || !in_array(strlen($data) % 8, [2, 4, 5, 7], true) || $pad !== 8 - strlen($data) % 8) {
+                throw new \InvalidArgumentException('base32Decode(): invalid padding.');
+            }
+        }
+
+        $data = strtoupper($data);
+        if (strspn($data, self::BASE32_ALPHABET) !== strlen($data)) {
+            throw new \InvalidArgumentException('base32Decode(): invalid character (the RFC 4648 base32 alphabet is A-Z and 2-7).');
+        }
+        if (in_array(strlen($data) % 8, [1, 3, 6], true)) {
+            throw new \InvalidArgumentException('base32Decode(): invalid length (' . strlen($data) . ' characters cannot encode whole bytes).');
+        }
+
+        $out = '';
+        $buffer = 0;
+        $bits = 0;
+        $length = strlen($data);
+        for ($i = 0; $i < $length; $i++) {
+            $buffer = ($buffer << 5) | strpos(self::BASE32_ALPHABET, $data[$i]);
+            $bits += 5;
+            if ($bits >= 8) {
+                $bits -= 8;
+                $out .= chr(($buffer >> $bits) & 0xFF);
+                $buffer &= (1 << $bits) - 1;
+            }
+        }
+        if ($buffer !== 0) {
+            throw new \InvalidArgumentException('base32Decode(): non-zero trailing bits (not the canonical encoding of any byte string).');
+        }
+
+        return $out;
+    }
+
+    /**
+     * Serializes a value as canonical JSON — RFC 8785, the JSON Canonicalization Scheme (JCS) —
+     * restricted to integers: the same data always gives the same bytes, in PHP and in any JCS
+     * implementation (JavaScript, Go, Java…). For what hashes or signs JSON: request hashes for
+     * idempotency keys, hash chains, signatures over a JSON document.
+     *
+     * - Object members sorted by their names' UTF-16 code units, as RFC 8785 requires (which differs
+     *   from a byte sort for characters outside the BMP, e.g. emoji, against U+E000..U+FFFF).
+     * - No whitespace anywhere.
+     * - Strings as ECMAScript JSON.stringify() writes them: '"' and '\' escaped, control characters
+     *   U+0000..U+001F as \b \t \n \f \r or \u00xx (lowercase hex); everything else literal, '/',
+     *   DEL and U+2028/U+2029 included.
+     * - null, true, false; integers within ±(2^53 − 1), the range a JavaScript number holds exactly.
+     *
+     * PHP → JSON mapping: a list array (array_is_list(), so also []) is a JSON array; any other
+     * array is an object, its int keys written as strings; a \stdClass is an object (an empty one is
+     * {}).
+     *
+     * DEVIATION from RFC 8785: floats are refused, even integral ones (1.0). Their canonical form is
+     * ECMAScript's shortest round-trip number formatting, which PHP does not provide; a float that
+     * serialized differently here than in JavaScript would silently break every hash or signature
+     * over it. Send money and measures as integers (cents) or strings.
+     *
+     * @param mixed $data The value to serialize
+     *
+     * @throws \InvalidArgumentException For a float, an integer outside ±(2^53 − 1), a string or a
+     *                                   member name that is not valid UTF-8, any object other than a
+     *                                   plain \stdClass (JsonSerializable, DateTime and enums
+     *                                   included — convert them first), a resource, or nesting
+     *                                   deeper than 512 levels (in practice a reference cycle).
+     *                                   To read the deepest output back, json_decode() needs a
+     *                                   depth of 513: its depth counts one level more than there
+     *                                   are arrays/objects.
+     * @return string The canonical JSON text, UTF-8
+     */
+    public static function canonicalJson(mixed $data): string {
+        return self::canonicalJsonValue($data, 0, '$');
+    }
+
+    /**
+     * One value of canonicalJson().
+     *
+     * @param mixed $value The value
+     * @param int $depth Containers already entered
+     * @param string $path Where the value is (for the exception message), e.g. "$.items[2]"
+     *
+     * @throws \InvalidArgumentException
+     */
+    private static function canonicalJsonValue(mixed $value, int $depth, string $path): string {
+        if ($value === null) {
+            return 'null';
+        }
+        if (is_bool($value)) {
+            return ($value ? 'true' : 'false');
+        }
+        if (is_int($value)) {
+            if ($value > self::CANONICAL_JSON_MAX_INT || $value < -self::CANONICAL_JSON_MAX_INT) {
+                throw new \InvalidArgumentException("canonicalJson(): the integer at {$path} is outside ±(2^53 - 1), the range a JSON number holds exactly in JavaScript; send it as a string.");
+            }
+
+            return (string) $value;
+        }
+        if (is_float($value)) {
+            throw new \InvalidArgumentException("canonicalJson(): the float at {$path} is refused (its canonical form needs ECMAScript number formatting); send an integer or a string.");
+        }
+        if (is_string($value)) {
+            return self::canonicalJsonString($value, $path);
+        }
+
+        $isPlainObject = is_object($value) && get_class($value) === \stdClass::class;
+        if (!is_array($value) && !$isPlainObject) {
+            throw new \InvalidArgumentException(
+                "canonicalJson(): " . get_debug_type($value) . " at {$path} cannot be serialized; only null, bool, int, string, arrays and stdClass are."
+            );
+        }
+        if ($depth >= self::CANONICAL_JSON_MAX_DEPTH) {
+            throw new \InvalidArgumentException("canonicalJson(): nesting deeper than " . self::CANONICAL_JSON_MAX_DEPTH . " levels (a reference cycle?).");
+        }
+
+        if (is_array($value) && array_is_list($value)) {
+            $items = [];
+            foreach ($value as $index => $item) {
+                $items[] = self::canonicalJsonValue($item, $depth + 1, "{$path}[{$index}]");
+            }
+
+            return '[' . implode(',', $items) . ']';
+        }
+
+        $members = [];
+        foreach (($isPlainObject ? get_object_vars($value) : $value) as $name => $item) {
+            $name = (string) $name;
+            if (!mb_check_encoding($name, 'UTF-8')) {
+                throw new \InvalidArgumentException("canonicalJson(): a member name at {$path} is not valid UTF-8.");
+            }
+            // UTF-16BE bytes compare exactly as UTF-16 code units do, which is the order RFC 8785
+            // prescribes (a byte or code point sort puts U+10000.. after U+E000..U+FFFF).
+            $members[] = [mb_convert_encoding($name, 'UTF-16BE', 'UTF-8'), $name, $item];
+        }
+        usort($members, static fn (array $a, array $b): int => strcmp($a[0], $b[0]));
+
+        $parts = [];
+        foreach ($members as [, $name, $item]) {
+            // The path is only for messages: a name that is not a plain identifier is not echoed.
+            $shown = (preg_match('/\A[A-Za-z_][A-Za-z0-9_-]{0,63}\z/', $name) === 1 ? '.' . $name : '[?]');
+            $parts[] = self::canonicalJsonString($name, $path) . ':' . self::canonicalJsonValue($item, $depth + 1, $path . $shown);
+        }
+
+        return '{' . implode(',', $parts) . '}';
+    }
+
+    /**
+     * A JSON string the way ECMAScript JSON.stringify() writes it (RFC 8785 section 3.2.2.2).
+     *
+     * @throws \InvalidArgumentException For invalid UTF-8 (overlong forms and surrogates included)
+     */
+    private static function canonicalJsonString(string $value, string $path): string {
+        if (!mb_check_encoding($value, 'UTF-8')) {
+            throw new \InvalidArgumentException("canonicalJson(): the string at {$path} is not valid UTF-8.");
+        }
+
+        // Byte-wise is safe: in UTF-8 the bytes 0x00-0x7F only ever encode themselves.
+        return '"' . preg_replace_callback(
+            '/[\x00-\x1F"\\\\]/',
+            static fn (array $m): string => match ($m[0]) {
+                '"'    => '\\"',
+                '\\'   => '\\\\',
+                "\x08" => '\\b',
+                "\t"   => '\\t',
+                "\n"   => '\\n',
+                "\x0C" => '\\f',
+                "\r"   => '\\r',
+                default => sprintf('\\u%04x', ord($m[0])),
+            },
+            $value
+        ) . '"';
     }
 
     /**

@@ -20,7 +20,7 @@ container, no configuration file.
   formatting, pt-BR date texts, Windows-1252 CSV files.
 - 🧩 **Pay for what you use** — PHPMailer, PhpSpreadsheet, the AWS SDK and aes-bridge are only
   needed by the class that uses them.
-- 🧪 **Tested** — about 2,400 PHPUnit tests, run on Windows and Linux.
+- 🧪 **Tested** — about 3,600 PHPUnit tests, run on Windows and Linux.
 
 ---
 
@@ -32,20 +32,20 @@ container, no configuration file.
 | `DBF` | Reads dBase (`.dbf`) files, with a configurable text encoding |
 | `File` | Directories, temp files, `.env` read/update, zip/unzip, uploads, file downloads, recursive delete (never follows links) |
 | `Formatter` | Number formatting (`R$ 1.234,56`), CPF/CNPJ/CEP masks, flat list → nested tree |
-| `HTTP` | cURL requests (`callWebService`), status headers, client IP behind trusted proxies, IP/CIDR matching, same-site check for forms, `Accept-Language`, JSON/XML responses, downloads |
+| `HTTP` | cURL requests (`callWebService`, with an opt-in SSRF guard that pins the connection to vetted public addresses), public-IP check (IANA special-purpose registries), URL vetting for server-side fetches, status headers, client IP behind trusted proxies, IP/CIDR matching, same-site check for forms, `Accept-Language`, JSON/XML responses, downloads |
 | `Keyring` | The keys `Security` uses: one current key plus previous keys, for key rotation |
 | `Mailer` | E-mail through PHPMailer: attachments, embedded images, your own text part, provider shortcuts (Gmail, Office 365, …), the server's reason on a failed send |
 | `Number` | Rounding (round/floor/ceil), random decimals, parity |
-| `Parser` | Conversions: array ↔ XML/object, JSON extraction, base64/base64url, hex/binary, booleans, text lines |
-| `RateLimiter` | Hits per bucket in fixed windows, in keyed files (no database); IPv6 counted by /64, networks by /24 and /48 |
-| `S3Storage` | Upload, download, copy, move, delete, list and find objects on Amazon S3 or an S3-compatible endpoint |
-| `Security` | Field, file and string encryption, key generation and rotation, blind-index hashes, signed form tokens, passwords (Argon2id), XSS sanitizing, input filtering |
+| `Parser` | Conversions: array ↔ XML/object, JSON extraction, canonical JSON (RFC 8785), base64/base64url, base32 (RFC 4648), hex/binary, booleans, text lines |
+| `RateLimiter` | Hits per bucket in fixed windows, in keyed files (no database) or in Redis for several servers (`RedisRateLimitStore`, atomic Lua); IPv6 counted by /64, networks by /24 and /48 |
+| `S3Storage` | Upload, download, copy, move, delete, list and find objects on Amazon S3 or an S3-compatible endpoint (Cloudflare R2, MinIO …); presigned GET/PUT URLs (the PUT can bind its Content-Type), multipart uploads whose parts the client sends, user metadata |
+| `Security` | Field, file and string encryption, key generation and rotation, subkeys, blind-index hashes, signed form tokens, signed expiring tokens (verifiable in JavaScript), session-bound CSRF tokens, opaque API tokens with a checksum, numeric and recovery codes, TOTP (RFC 6238), webhook signatures (Standard Webhooks), PKCE (RFC 7636), passwords (Argon2id, tunable costs, rehash check), XSS sanitizing, input filtering |
 | `Spreadsheet` | Reads `.xlsx` / `.xls` / `.ods` / `.csv` / `.html` into arrays |
 | `SQL` | Literal escaping and batched MySQL `INSERT … ON DUPLICATE KEY UPDATE` builder |
 | `Str` | Multibyte-safe string helpers: accents, casing, substrings, occurrences, random keys and GUIDs, e-mail addresses redacted from log text |
 | `System` | Memory units and usage, server memory, seeds, timers |
 | `URL` | HTTP header arrays, URL encoding and normalization, appending query parameters |
-| `Validator` | CPF, CNPJ, e-mail (syntax, and whether its domain receives mail), password rules, JSON, XML, HTML, base64, dates, emptiness checks |
+| `Validator` | CPF, CNPJ, e-mail (syntax, and whether its domain receives mail), password rules (NIST SP 800-63B style policies, context words), breached passwords (Pwned Passwords, k-anonymity), JSON, XML, HTML, base64, dates, emptiness checks |
 
 ---
 
@@ -58,12 +58,13 @@ container, no configuration file.
 |---|---|
 | `ext-openssl` | `Security` encryption (and `SQL::encryptDataDB`, which delegates to it) |
 | `ext-dom`, `ext-libxml`, `ext-simplexml` | `Security::xssCleanRecursive`, `Parser` XML helpers, `Validator::validateXml`, `Mailer` embedded images |
-| `ext-curl` | `HTTP::callWebService` |
+| `ext-curl` | `HTTP::callWebService`, the default lookup of `Validator::isPasswordPwned` |
 | `ext-zip` | `File` zip/unzip helpers |
 | `ext-ctype` | `Validator::isHex` (falls back to a regex without it), `S3Storage` mode parsing |
-| `ext-intl` | *(optional)* `URL` — converts internationalized hosts (`münchen.de`) to punycode |
+| `ext-intl` | *(optional)* `URL` and `HTTP::resolvePublicUrl` — convert internationalized hosts (`münchen.de`) to punycode; `Validator::validatePassword` — NFKC before comparing with `notEqualTo` |
 | `ext-fileinfo` | *(optional)* `S3Storage` — content-type detection on upload |
 | `ext-iconv` | *(optional)* `DBF` — code pages mbstring lacks (CP437, CP852, CP1250) |
+| `ext-redis` | *(optional)* `RedisRateLimitStore::fromPhpRedis` — any other Redis client works through its constructor |
 | `phpmailer/phpmailer` | `Mailer` |
 | `phpoffice/phpspreadsheet` | `Spreadsheet` |
 | `aws/aws-sdk-php` | `S3Storage` |
@@ -176,6 +177,20 @@ setters and `File::setDownloadBlockSize()` accept `null` to restore their defaul
 | `DateTime::setDefaultTimezone()` / `setDefaultFormat()` | PHP's default timezone / `Y-m-d` |
 | `File::setDefaultMode()` / `setDownloadBlockSize()` | `0755` / 3 MiB |
 | `S3Storage::setKey()`, `setSecret()`, `setRegion()`, `setBucket()`, `setEndpoint()` … (`reset()` clears them) | — |
+| `S3Storage::setCopyChecksumAlgorithm()` — checksum algorithm `copy()`/`move()`/`rename()` ask CopyObject for: one S3 defines (`CRC32`, `CRC32C`, `SHA1`, `SHA256`, `CRC64NVME`, `SHA512`, `MD5`, `XXHASH64`, `XXHASH3`, `XXHASH128`, any case), or `null` for none (for an S3-compatible service that does not support it); any other value returns `false`. A per-call `$options['ChecksumAlgorithm']` follows the same list | `'auto'`: SHA-256, none when the endpoint the S3 client sends to has a host ending in `.r2.cloudflarestorage.com` (Cloudflare R2's S3 API, which does not support it on CopyObject). That endpoint is the `setEndpoint()` value, else the one the AWS SDK configures by itself from `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL` or `endpoint_url` in the shared AWS config. A proxy or custom domain in front of R2 is not detected |
+
+**Cloudflare R2 and `$overwrite = false`.** On an R2 S3 API endpoint (detected as above), `copy()`, `move()`
+and `rename()` without overwrite send R2's `cf-copy-destination-if-none-match: *` instead of the standard
+`If-None-Match: *`, which R2's [S3 API compatibility list](https://developers.cloudflare.com/r2/api/s3/api/)
+does not list for CopyObject. AWS and every other endpoint keep `If-None-Match`. R2 answers 412 when the
+destination exists: the call returns `false`, and `move()` keeps the source. The header is a Cloudflare
+[extension, in beta](https://developers.cloudflare.com/r2/api/s3/extensions/), and Cloudflare says it is not
+atomic with the source conditions (`x-amz-copy-source-if-…`). If R2 ignored it, a no-overwrite `move()` would
+overwrite the destination and then delete the source, so verify it once against a throwaway R2 bucket:
+
+1. put `dst.txt` with the body `old` and `src.txt` with the body `new`;
+2. `S3Storage::copy('src.txt', 'dst.txt')` must return `false` and leave `dst.txt` reading `old`;
+3. `S3Storage::copy('src.txt', 'dst.txt', true)` must return `true`.
 
 ---
 
@@ -190,8 +205,12 @@ vendor/bin/phpunit tests/SecurityFileEncryptionTest.php
 
 - The dev dependencies need `ext-zip` enabled (`composer install` checks it). Running the suite also
   needs `ext-openssl`, `ext-dom`/`ext-simplexml`/`ext-libxml`, `ext-curl` and `pdo_sqlite`.
-- No test touches the network: HTTP and Mailer run against loopback servers, and S3 runs on the AWS
-  SDK's `MockHandler`.
+- No test touches the network: HTTP and Mailer run against loopback servers, S3 runs on the AWS
+  SDK's `MockHandler`, DNS lookups and the Pwned Passwords lookup are injected.
+- `tests/RedisRateLimitStoreTest.php` runs the Redis store's Lua scripts against a live Redis only
+  when `REDIS_URL` is set (`redis://[:password@]host[:port][/db]`, e.g. `redis://127.0.0.1:6379/15`);
+  it uses phpredis when `ext-redis` is loaded and a small built-in RESP client otherwise, and
+  deletes the keys it wrote.
 - `tests/SQLEngineTest.php` checks the SQL escaping against a real SQLite (`pdo_sqlite`), and
   against a live MySQL only when `VDPH_TEST_MYSQL_DSN` (plus `_USER` / `_PASSWORD`) is set.
 - Tests that need something the platform lacks (symlink privilege, POSIX permissions, a locale) are

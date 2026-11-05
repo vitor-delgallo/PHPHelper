@@ -3243,6 +3243,12 @@ class Security {
     }
 
     /**
+     * Lowest Argon2id memory_cost accepted, in KiB: 7168 (7 MiB), the least memory of the OWASP
+     * Password Storage Cheat Sheet's Argon2id profiles (with time_cost 5).
+     */
+    private const ARGON2_MIN_MEMORY_KIB = 7168;
+
+    /**
      * Hashes a password with Argon2id, for storage.
      *
      * Rejects an empty password LOUDLY. It previously returned "" — which is not a hash — for any
@@ -3254,15 +3260,42 @@ class Security {
      * The returned hash is self-describing (algorithm, cost and salt are embedded), so no salt or
      * algorithm needs to be stored alongside it. Store it as-is; it is never "" and never null.
      *
+     * COSTS. Without $options, PHP's defaults apply (today memory_cost 65536 KiB = 64 MiB,
+     * time_cost 4, threads 1) — exactly what this method always did. To raise or tune them, pass
+     * the same $options here and to passwordNeedsRehash(), which then tells which stored hashes to
+     * upgrade at the next login. memory_cost is in KiB, not MiB: 65536 is 64 MiB, and 64 would be
+     * 64 KiB — far too weak.
+     *
+     * OWASP's Password Storage Cheat Sheet gives five Argon2id profiles of equal strength, all with
+     * threads 1: memory_cost 47104 (46 MiB) with time_cost 1, 19456 (19 MiB) with 2, 12288 (12 MiB)
+     * with 3, 9216 (9 MiB) with 4, and 7168 (7 MiB) with 5. A memory_cost below 7168 KiB, the
+     * lowest of them, is REFUSED: it is almost always MiB written where KiB is meant
+     * (memory_cost 64 for 64 MiB). Above that floor, pair less memory with more passes as the
+     * profiles do; only Argon2's own limits are checked for time_cost and threads.
+     *
+     * BEHAVIOR CHANGE: the second parameter is new. A second argument used to be silently ignored
+     * (PHP drops extra arguments to a userland function), so a password_hash()-style call such as
+     * encryptPassword($pw, PASSWORD_DEFAULT) hashed with PHP's defaults; now the second argument
+     * must be an options array, and anything else is a \TypeError. Drop the argument (or pass [])
+     * for the former behavior.
+     *
      * @param string|null $password Password to hash. Must be a non-empty string. NULL and "" are
      *                              rejected; "0" is a perfectly valid password and IS hashed.
+     * @param array{memory_cost?: int, time_cost?: int, threads?: int} $options Argon2id costs; a
+     *        missing key keeps PHP's default. memory_cost in KiB, at least 7168 (and at least
+     *        8 x threads) and at most 2^32 - 1; time_cost 1..2^32 - 1; threads 1..16777215 (a build
+     *        whose Argon2 comes from libsodium accepts only 1). [] = PHP's defaults.
      *
      * @throws \Exception When $password is null or "". An empty password is a validation failure
      *                    the caller must handle — it is never silently turned into a stored value.
      *                    Also when this PHP build has no Argon2 support.
+     * @throws \InvalidArgumentException For an unknown option, a value that is not an int, or one
+     *                                   out of range — memory_cost below 7168 KiB included, and
+     *                                   what this PHP build's Argon2 refuses (its \ValueError is
+     *                                   converted, never leaked).
      * @return string Argon2id hash, always non-empty
      */
-    public static function encryptPassword(#[\SensitiveParameter] ?string $password): string {
+    public static function encryptPassword(#[\SensitiveParameter] ?string $password, array $options = []): string {
         // Strict test, matching this file's null/"" idiom elsewhere: empty() would also swallow the
         // legitimate password "0".
         if ($password === null || $password === "") {
@@ -3274,7 +3307,100 @@ class Security {
             throw new \Exception("Argon2id is not available in this PHP build.");
         }
 
-        return password_hash($password, PASSWORD_ARGON2ID);
+        if ($options === []) {
+            return password_hash($password, PASSWORD_ARGON2ID);
+        }
+
+        $options = self::argon2Options($options, __FUNCTION__);
+        try {
+            return password_hash($password, PASSWORD_ARGON2ID, $options);
+        } catch (\ValueError $e) {
+            throw new \InvalidArgumentException("encryptPassword(): this PHP build refuses these Argon2id costs: " . $e->getMessage(), 0, $e);
+        }
+    }
+
+    /**
+     * Whether a stored password hash should be replaced: TRUE when it is not Argon2id (a legacy
+     * bcrypt or Argon2i hash, or anything that is not a hash at all), or when its costs differ from
+     * $options — from PHP's defaults when $options is [] (the costs encryptPassword() uses then).
+     *
+     * Call it after a SUCCESSFUL verifyPassword(), when the plain password is at hand, and store a
+     * fresh encryptPassword($password, $options) when it says so:
+     *
+     * ```php
+     * if (Security::verifyPassword($password, $row['hash'])) {
+     *     if (Security::passwordNeedsRehash($row['hash'], $costs)) {
+     *         $db->execute('UPDATE users SET hash = ? WHERE id = ?', [Security::encryptPassword($password, $costs), $row['id']]);
+     *     }
+     *     // ... log in
+     * }
+     * ```
+     *
+     * Lowered costs count as a difference too: the hash is rewritten to match $options either way.
+     *
+     * @param string $hash The stored hash
+     * @param array{memory_cost?: int, time_cost?: int, threads?: int} $options As for encryptPassword()
+     *
+     * @throws \Exception When this PHP build has no Argon2 support
+     * @throws \InvalidArgumentException For invalid $options, as encryptPassword() (memory_cost
+     *                                   below 7168 KiB included)
+     * @return bool
+     */
+    public static function passwordNeedsRehash(#[\SensitiveParameter] string $hash, array $options = []): bool {
+        if (!defined('PASSWORD_ARGON2ID')) {
+            throw new \Exception("Argon2id is not available in this PHP build.");
+        }
+
+        return password_needs_rehash($hash, PASSWORD_ARGON2ID, ($options === [] ? [] : self::argon2Options($options, __FUNCTION__)));
+    }
+
+    /**
+     * Validates Argon2id cost options before PHP sees them: password_hash() would raise a
+     * \ValueError for a bad value and silently ignore an unknown key (a typo such as "memory" would
+     * hash with the default cost), and password_needs_rehash() checks nothing at all. On top of
+     * Argon2's own limits, memory_cost must be at least ARGON2_MIN_MEMORY_KIB.
+     *
+     * @param array $options memory_cost / time_cost / threads
+     * @param string $method Calling method, for the message
+     *
+     * @throws \InvalidArgumentException
+     * @return array<string, int> The options, unchanged
+     */
+    private static function argon2Options(array $options, string $method): array {
+        $unknown = array_diff(array_map('strval', array_keys($options)), ['memory_cost', 'time_cost', 'threads']);
+        if ($unknown !== []) {
+            throw new \InvalidArgumentException(
+                "{$method}(): unknown option(s) " . json_encode(array_values($unknown)) . "; the Argon2id options are memory_cost, time_cost and threads."
+            );
+        }
+        foreach ($options as $name => $value) {
+            if (!is_int($value)) {
+                throw new \InvalidArgumentException("{$method}(): option '{$name}' must be an int; " . get_debug_type($value) . " given.");
+            }
+        }
+
+        $threads = $options['threads'] ?? PASSWORD_ARGON2_DEFAULT_THREADS;
+        $time = $options['time_cost'] ?? PASSWORD_ARGON2_DEFAULT_TIME_COST;
+        $memory = $options['memory_cost'] ?? PASSWORD_ARGON2_DEFAULT_MEMORY_COST;
+        if ($threads < 1 || $threads > 0xFFFFFF) {
+            throw new \InvalidArgumentException("{$method}(): threads must be between 1 and 16777215; {$threads} given.");
+        }
+        if ($time < 1 || $time > 0xFFFFFFFF) {
+            throw new \InvalidArgumentException("{$method}(): time_cost must be between 1 and 4294967295; {$time} given.");
+        }
+        if ($memory < self::ARGON2_MIN_MEMORY_KIB) {
+            throw new \InvalidArgumentException(
+                "{$method}(): memory_cost is in KiB and must be at least " . self::ARGON2_MIN_MEMORY_KIB
+                . " (7 MiB, the lowest OWASP Argon2id profile); {$memory} given. 64 MiB is 65536."
+            );
+        }
+        if ($memory < 8 * $threads || $memory > 0xFFFFFFFF) {
+            throw new \InvalidArgumentException(
+                "{$method}(): memory_cost (KiB) must be at least 8 x threads (" . (8 * $threads) . ") and at most 4294967295; {$memory} given."
+            );
+        }
+
+        return $options;
     }
 
     /**
@@ -3294,7 +3420,1213 @@ class Security {
      * @return bool True only if $password matches $hash. False for a wrong password AND for any
      *              malformed/empty $hash — a false is never proof the hash was valid.
      */
-    public static function verifyPassword(#[\SensitiveParameter] string $password, string $hash): bool {
+    public static function verifyPassword(#[\SensitiveParameter] string $password, #[\SensitiveParameter] string $hash): bool {
         return password_verify($password, $hash);
+    }
+
+    // =============================================================================================
+    // Subkeys
+    // =============================================================================================
+
+    /**
+     * Prefix of the HKDF info of every deriveSubkey() key, and of nothing else: deriveSubkey() is
+     * the only place it is used. No internal derivation of this class (key-id, search-hash,
+     * db-cell, local, derived-key, file-v3|…, signed-token|…, csrf-token|…) has an info that starts
+     * with it, so no $purpose can ever reproduce an internal key. tests/SecuritySignedTokenTest.php
+     * reads every derivation of this file to check both.
+     */
+    private const SUBKEY_INFO_PREFIX = 'subkey|';
+
+    /** Longest deriveSubkey() purpose, in bytes. */
+    private const SUBKEY_MAX_PURPOSE_BYTES = 128;
+
+    /**
+     * A key of its own for another component or service, derived from the master key, so that the
+     * master key itself is never handed out: a webhook signer, a cache that encrypts its entries,
+     * a service that authenticates its own messages. Whoever holds a subkey learns nothing about
+     * the master key, any other subkey or any internal key. (A service that verifies signToken()
+     * tokens is given signedTokenKeys(), not a subkey.)
+     *
+     * DERIVATION (stable): HKDF-SHA256 (RFC 5869) with IKM = the master key, an empty salt and
+     * info = "subkey|{length}|{purpose}", e.g. "subkey|32|edge-worker", output $length bytes.
+     * The length is part of the info, so a 16-byte and a 32-byte subkey of one purpose are
+     * unrelated (plain HKDF would make the first a prefix of the second).
+     *
+     * DOMAIN SEPARATION: no derivation this class does internally (key ids, DB cells, local
+     * values, file keys, blind indexes, form tokens, cross-platform passphrases, the keys of
+     * signToken() and of CSRF tokens) has an info that starts with "subkey|", so no $purpose — any
+     * text at all — can reproduce an internal key. A subkey is never the key of signToken(): to let
+     * another service verify signed tokens, hand it signedTokenKeys() instead.
+     *
+     * KEY ROTATION: the subkey comes from the CURRENT key of a Keyring. For the subkey under a
+     * previous key, pass that key: `Security::deriveSubkey($keys->get($oldId), $purpose)`.
+     *
+     * @param string|Keyring $key Master key (>= 32 bytes) or keyring (its current key)
+     * @param string $purpose What the subkey is for: not empty, at most 128 bytes, no NUL byte. Used
+     *                        as raw bytes; keep it ASCII if another language must derive it too.
+     * @param int $length Subkey length in bytes, 16..64
+     *
+     * @throws \InvalidArgumentException For a key shorter than 32 bytes, an invalid $purpose or $length
+     * @return string Raw bytes (base64- or hex-encode them to hand them over)
+     */
+    public static function deriveSubkey(#[\SensitiveParameter] string|Keyring $key, string $purpose, int $length = 32): string {
+        $keyring = self::keyring($key);
+        if ($purpose === '' || strlen($purpose) > self::SUBKEY_MAX_PURPOSE_BYTES || str_contains($purpose, "\0")) {
+            throw new \InvalidArgumentException(
+                "deriveSubkey(): \$purpose must be 1 to " . self::SUBKEY_MAX_PURPOSE_BYTES . " bytes with no NUL byte."
+            );
+        }
+        if ($length < 16 || $length > 64) {
+            throw new \InvalidArgumentException("deriveSubkey(): \$length must be between 16 and 64 bytes; {$length} given.");
+        }
+
+        // The only use of SUBKEY_INFO_PREFIX: no internal key may be derived through this method.
+        return hash_hkdf('sha256', $keyring->currentKey(), $length, self::SUBKEY_INFO_PREFIX . $length . '|' . $purpose, '');
+    }
+
+    /**
+     * RFC 4648 section 5 base64url, without padding.
+     */
+    private static function base64UrlNoPad(#[\SensitiveParameter] string $bytes): string {
+        return rtrim(strtr(base64_encode($bytes), '+/', '-_'), '=');
+    }
+
+    /**
+     * Refuses an invalid purpose for signToken()/verifyToken(): the rules of generateFormToken()'s
+     * purpose (not empty, at most 64 bytes, no NUL byte).
+     *
+     * @throws \InvalidArgumentException
+     */
+    private static function assertTokenPurpose(string $purpose, string $method): void {
+        if ($purpose === '' || strlen($purpose) > self::MAX_SALT_BYTES || str_contains($purpose, "\0")) {
+            throw new \InvalidArgumentException("{$method}(): \$purpose must be 1 to " . self::MAX_SALT_BYTES . " bytes with no NUL byte.");
+        }
+    }
+
+    // =============================================================================================
+    // Opaque tokens
+    // =============================================================================================
+
+    /** Base62 digits in ASCII order, so equal-length base62 strings compare like the numbers. */
+    private const BASE62_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+
+    /** Random bytes of a generateToken() token: 16 (128 bits) to 64. */
+    private const TOKEN_MIN_BYTES = 16;
+    private const TOKEN_MAX_BYTES = 64;
+
+    /** Longest generateToken() prefix. */
+    private const TOKEN_MAX_PREFIX = 32;
+
+    /** Base62 characters of the CRC32 checksum: 62^6 > 2^32. */
+    private const TOKEN_CHECKSUM_CHARS = 6;
+
+    /**
+     * Largest base62 random part per byte count (cached; its length is the random part's length).
+     *
+     * @var array<int, string>
+     */
+    private static array $tokenMaxRandom = [];
+
+    /**
+     * A random opaque token — an API key, a personal access token, a password-reset or e-mail
+     * confirmation link token — in the style of GitHub's token format, so that secret scanners can
+     * recognize it and a typo can be refused before any database lookup:
+     *
+     *     {prefix}{random}{checksum}
+     *
+     * - random: $bytes bytes from the CSPRNG as a base62 number (digits 0-9 A-Z a-z, in that
+     *   order), left-padded with '0' to a FIXED length for a given $bytes: 43 characters for 32
+     *   bytes, 22 for 16, 86 for 64. All $bytes x 8 bits are random.
+     * - checksum: CRC-32 (IEEE, as PHP's crc32() and zlib) of "{prefix}{random}", as 6 base62
+     *   characters, left-padded with '0'.
+     *
+     * The checksum is a TYPO AND GARBAGE FILTER, NOT A SECURITY CONTROL: anyone can compute it, so
+     * it proves nothing about who made the token. It lets isWellFormedToken() refuse a mistyped or
+     * random string without touching the database, and lets a scanner tell a real token from noise.
+     *
+     * STORAGE: never store the token itself. Store its keyed hash, one salt per kind of token:
+     *
+     * ```php
+     * $token = Security::generateToken('pat_');                         // shown to the user once
+     * $hash  = Security::generateSearchHash($token, $keys, 'api-token'); // stored, UNIQUE column
+     * // on each request:
+     * if (!Security::isWellFormedToken($given, 'pat_')) { ... 401 }
+     * $row = $db->fetch('SELECT ... WHERE token_hash IN (...)', Security::generateSearchHashes($given, $keys, 'api-token'));
+     * ```
+     *
+     * generateSearchHash() is an HMAC under a subkey of your master key: a leaked database does not
+     * give the tokens, and cannot be brute-forced without the key. During a key rotation look up
+     * with generateSearchHashes() (one hash per key of the keyring), and re-hash a row under the
+     * current key when it is found under an old one.
+     *
+     * @param string $prefix Identifies the kind of token (e.g. "pat_", "app_live_"): 0 to 32
+     *                       characters of [A-Za-z0-9_]. End it with "_" for readability.
+     * @param int $bytes Random bytes, 16 (128 bits) to 64
+     *
+     * @throws \InvalidArgumentException For an invalid $prefix or $bytes
+     * @throws \Exception When no cryptographically strong RNG is available
+     * @return string
+     */
+    public static function generateToken(string $prefix = '', int $bytes = 32): string {
+        $length = strlen(self::tokenMaxRandom($prefix, $bytes, __FUNCTION__));
+        $random = str_pad(self::base62Encode(self::secureRandomBytes($bytes)), $length, '0', STR_PAD_LEFT);
+
+        return $prefix . $random . self::tokenChecksum($prefix . $random);
+    }
+
+    /**
+     * Whether $token has the exact shape generateToken($prefix, $bytes) gives — prefix, alphabet,
+     * length, a random part within range and a matching checksum — so that garbage and typos are
+     * refused before a database lookup. TRUE does NOT mean the token exists or is valid: only the
+     * lookup of its hash says that (see generateToken()). Never throws for what a client sends.
+     *
+     * @param mixed $token What the client sent
+     * @param string $prefix The prefix it was generated with
+     * @param int $bytes The byte count it was generated with (default 32, as generateToken())
+     *
+     * @throws \InvalidArgumentException For an invalid $prefix or $bytes (the caller's mistake)
+     * @return bool
+     */
+    public static function isWellFormedToken(#[\SensitiveParameter] mixed $token, string $prefix = '', int $bytes = 32): bool {
+        $max = self::tokenMaxRandom($prefix, $bytes, __FUNCTION__);
+        $length = strlen($max);
+
+        if (!is_string($token) || strlen($token) !== strlen($prefix) + $length + self::TOKEN_CHECKSUM_CHARS
+            || !str_starts_with($token, $prefix)) {
+            return false;
+        }
+        $body = substr($token, strlen($prefix));
+        if (strspn($body, self::BASE62_ALPHABET) !== strlen($body)) {
+            return false;
+        }
+        $random = substr($body, 0, $length);
+
+        // Equal-length base62 strings compare like their numbers (the alphabet is in ASCII order).
+        return strcmp($random, $max) <= 0
+            && hash_equals(self::tokenChecksum($prefix . $random), substr($body, $length));
+    }
+
+    /**
+     * Validates a token prefix and byte count, and returns the largest random part for $bytes
+     * (the base62 of $bytes 0xFF bytes), whose length is the random part's length.
+     *
+     * @throws \InvalidArgumentException
+     */
+    private static function tokenMaxRandom(string $prefix, int $bytes, string $method): string {
+        if (preg_match('/\A[A-Za-z0-9_]{0,' . self::TOKEN_MAX_PREFIX . '}\z/', $prefix) !== 1) {
+            throw new \InvalidArgumentException("{$method}(): \$prefix must be 0 to " . self::TOKEN_MAX_PREFIX . " characters of [A-Za-z0-9_].");
+        }
+        if ($bytes < self::TOKEN_MIN_BYTES || $bytes > self::TOKEN_MAX_BYTES) {
+            throw new \InvalidArgumentException(
+                "{$method}(): \$bytes must be between " . self::TOKEN_MIN_BYTES . " and " . self::TOKEN_MAX_BYTES . "; {$bytes} given."
+            );
+        }
+
+        return self::$tokenMaxRandom[$bytes] ??= self::base62Encode(str_repeat("\xFF", $bytes));
+    }
+
+    /** The 6-character base62 CRC-32 of $text. */
+    private static function tokenChecksum(#[\SensitiveParameter] string $text): string {
+        $crc = crc32($text);
+        $out = '';
+        for ($i = 0; $i < self::TOKEN_CHECKSUM_CHARS; $i++) {
+            $out = self::BASE62_ALPHABET[$crc % 62] . $out;
+            $crc = intdiv($crc, 62);
+        }
+
+        return $out;
+    }
+
+    /**
+     * Bytes as a base62 number (big-endian), without leading zeros ("0" for all-zero bytes).
+     */
+    private static function base62Encode(#[\SensitiveParameter] string $bytes): string {
+        $digits = array_values(unpack('C*', $bytes));
+        $out = '';
+        while ($digits !== []) {
+            $remainder = 0;
+            $quotient = [];
+            foreach ($digits as $digit) {
+                $accumulator = $remainder * 256 + $digit;
+                $q = intdiv($accumulator, 62);
+                $remainder = $accumulator % 62;
+                if ($quotient !== [] || $q !== 0) {
+                    $quotient[] = $q;
+                }
+            }
+            $out .= self::BASE62_ALPHABET[$remainder];
+            $digits = $quotient;
+        }
+
+        return ($out === '' ? '0' : strrev($out));
+    }
+
+    // =============================================================================================
+    // Short codes
+    // =============================================================================================
+
+    /** Crockford's base32 alphabet: no I, L, O or U, so no letter is mistaken for a digit. */
+    private const CROCKFORD_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+
+    /** Longest input normalizeCode() looks at, in bytes; anything longer gives "". */
+    private const CODE_MAX_INPUT_BYTES = 256;
+
+    /**
+     * A random numeric code — e-mail or SMS verification, a sign-in confirmation — uniform over
+     * 0 .. 10^$digits - 1 (random_int(), no modulo bias) and zero-padded: "004217" is as likely as
+     * "999999".
+     *
+     * Such a code is LOW-ENTROPY (6 digits = 1,000,000 values): store it keyed,
+     * `Security::generateSearchHash(Security::normalizeCode($code), $keys, 'email-code')`, never as
+     * plain SHA-256 — a plain hash of a 6-digit code is reversed from a leaked database in
+     * milliseconds by hashing all million values. Also give it a short expiry, a small number of
+     * attempts (RateLimiter) and use it once.
+     *
+     * @param int $digits 4 to 10
+     *
+     * @throws \InvalidArgumentException For $digits outside 4..10
+     * @throws \Exception When no cryptographically strong RNG is available
+     * @return string Exactly $digits ASCII digits
+     */
+    public static function generateNumericCode(int $digits = 6): string {
+        if ($digits < 4 || $digits > 10) {
+            throw new \InvalidArgumentException("generateNumericCode(): \$digits must be between 4 and 10; {$digits} given.");
+        }
+
+        return str_pad((string) random_int(0, 10 ** $digits - 1), $digits, '0', STR_PAD_LEFT);
+    }
+
+    /**
+     * A batch of one-time recovery codes (2FA backup codes), shown to the user once: characters
+     * drawn uniformly from Crockford's base32 alphabet 0123456789ABCDEFGHJKMNPQRSTVWXYZ (5 bits
+     * each; no I, L, O or U), in groups joined by "-" — "7KQ2-MZ9F" by default (40 bits). The codes
+     * of one batch are all different.
+     *
+     * Store each one keyed, as for generateNumericCode():
+     * `Security::generateSearchHash(Security::normalizeCode($code), $keys, 'recovery-code')`, and
+     * delete it once used. normalizeCode() makes "7kq2 mz9f" and "7KQ2-MZ9F" the same code.
+     *
+     * @param int $count Codes in the batch, 1 to 100
+     * @param int $length Characters per code, without the hyphens: 8 (40 bits) to 32
+     * @param int $groupSize Characters per group; 0, or $length or more, for no hyphen
+     *
+     * @throws \InvalidArgumentException For a bound outside its range
+     * @throws \Exception When no cryptographically strong RNG is available
+     * @return string[] A list of $count distinct codes
+     */
+    public static function generateRecoveryCodes(int $count = 10, int $length = 8, int $groupSize = 4): array {
+        if ($count < 1 || $count > 100) {
+            throw new \InvalidArgumentException("generateRecoveryCodes(): \$count must be between 1 and 100; {$count} given.");
+        }
+        if ($length < 8 || $length > 32) {
+            throw new \InvalidArgumentException("generateRecoveryCodes(): \$length must be between 8 and 32; {$length} given.");
+        }
+        if ($groupSize < 0) {
+            throw new \InvalidArgumentException("generateRecoveryCodes(): \$groupSize must be 0 (no grouping) or more; {$groupSize} given.");
+        }
+
+        $codes = [];
+        while (count($codes) < $count) {
+            $code = '';
+            for ($i = 0; $i < $length; $i++) {
+                $code .= self::CROCKFORD_ALPHABET[random_int(0, 31)];
+            }
+            if ($groupSize > 0 && $groupSize < $length) {
+                $code = implode('-', str_split($code, $groupSize));
+            }
+            $codes[$code] = true;
+        }
+
+        return array_map('strval', array_keys($codes));
+    }
+
+    /**
+     * What to apply to a code the user typed before hashing and comparing it: removes whitespace
+     * (ASCII whitespace and the no-break space) and hyphens (ASCII and the Unicode hyphens, dashes
+     * and minus sign a copy-paste brings in), uppercases ASCII letters, and maps Crockford's
+     * confusables O to 0, I and L to 1. So " 7kq2-mz9f\n" gives "7KQ2MZ9F" and "123 456" gives
+     * "123456" — a numeric code passes through unchanged.
+     *
+     * Apply it on both sides: hash `normalizeCode($code)` when storing a generated code too.
+     * Never throws. GARBAGE GIVES "": a non-string, anything longer than 256 bytes, and anything
+     * left with a character other than 0-9 and A-Z after the steps above — punctuation, markup, a
+     * NUL byte, a non-ASCII letter or digit, invalid UTF-8. "" matches no stored code
+     * (generateSearchHash("") is ""): refuse an empty normalized code before looking it up.
+     *
+     * @param mixed $input What the user typed
+     *
+     * @return string The normalized code (only 0-9 and A-Z), or ""
+     */
+    public static function normalizeCode(#[\SensitiveParameter] mixed $input): string {
+        if (!is_string($input) || strlen($input) > self::CODE_MAX_INPUT_BYTES) {
+            return '';
+        }
+
+        $code = str_replace(
+            [' ', "\t", "\n", "\r", "\v", "\f", "\u{00A0}", '-', "\u{2010}", "\u{2011}", "\u{2012}", "\u{2013}", "\u{2014}", "\u{2015}", "\u{2212}"],
+            '',
+            $input
+        );
+
+        // strtoupper() is ASCII-only since PHP 8.2 (no locale), which is what is wanted here.
+        $code = strtr(strtoupper($code), 'OIL', '011');
+
+        return (strspn($code, '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ') === strlen($code) ? $code : '');
+    }
+
+    // =============================================================================================
+    // TOTP (RFC 6238)
+    // =============================================================================================
+
+    /** TOTP secrets: RFC 4226 requires at least 128 bits; 64 bytes is RFC 6238's SHA-512 seed. */
+    private const TOTP_MIN_SECRET_BYTES = 16;
+    private const TOTP_MAX_SECRET_BYTES = 64;
+
+    /** Widest verifyTotp() window, in steps on each side. */
+    private const TOTP_MAX_WINDOW = 10;
+
+    /**
+     * Latest $now verifyTotp() accepts: 999999999999 (12 digits, the year 33658), as webhook
+     * timestamps. It keeps the time step plus the window far from PHP_INT_MAX, where the step
+     * arithmetic would turn into floats.
+     */
+    private const TOTP_MAX_NOW = 999999999999;
+
+    /**
+     * A new TOTP secret: $bytes from the CSPRNG in RFC 4648 base32 without padding, as
+     * authenticator apps take it (20 bytes = 32 characters). Store it ENCRYPTED
+     * (encryptDataDB with its own dbContext), never in clear: it is a shared secret, and whoever
+     * reads it can make every future code.
+     *
+     * @param int $bytes 16 (RFC 4226's minimum, 128 bits) to 64; RFC 4226 recommends 20 (160 bits)
+     *
+     * @throws \InvalidArgumentException For $bytes outside 16..64
+     * @throws \Exception When no cryptographically strong RNG is available
+     * @return string Base32, uppercase, unpadded
+     */
+    public static function generateTotpSecret(int $bytes = 20): string {
+        if ($bytes < self::TOTP_MIN_SECRET_BYTES || $bytes > self::TOTP_MAX_SECRET_BYTES) {
+            throw new \InvalidArgumentException(
+                "generateTotpSecret(): \$bytes must be between " . self::TOTP_MIN_SECRET_BYTES . " and " . self::TOTP_MAX_SECRET_BYTES . "; {$bytes} given."
+            );
+        }
+
+        return Parser::base32Encode(self::secureRandomBytes($bytes));
+    }
+
+    /**
+     * The otpauth:// Key URI an authenticator app reads (usually from a QR code):
+     *
+     *     otpauth://totp/{issuer}:{account}?secret={secret}&issuer={issuer}[&algorithm=…][&digits=…][&period=…]
+     *
+     * The label parts and the issuer parameter are percent-encoded per RFC 3986 (rawurlencode: a
+     * space is %20, never "+"), the colon between issuer and account is literal, the secret is
+     * written in canonical uppercase unpadded base32, and algorithm (SHA256/SHA512), digits and
+     * period appear only when they are not the defaults (SHA1, 6, 30) — many apps ignore them, so
+     * prefer the defaults for codes people type.
+     *
+     * The URI holds the secret: render the QR code on the server or in the page, never through a
+     * third-party QR service, and do not log it.
+     *
+     * @param string $secret Base32 secret (generateTotpSecret())
+     * @param string $account The user's account name, e.g. an e-mail address
+     * @param string $issuer Who the account is with, e.g. the site's name
+     * @param array{algorithm?: string, digits?: int, period?: int} $options As for totpCode()
+     *
+     * @throws \InvalidArgumentException For an invalid secret or option, or an $account/$issuer
+     *                                   that is empty, contains ":" (the label separator), a
+     *                                   control character or invalid UTF-8
+     * @return string
+     */
+    public static function totpUri(#[\SensitiveParameter] string $secret, string $account, string $issuer, array $options = []): string {
+        $key = self::totpKey($secret, __FUNCTION__);
+        [$algorithm, $digits, $period] = self::totpOptions($options, __FUNCTION__);
+        foreach (['$account' => $account, '$issuer' => $issuer] as $name => $value) {
+            if ($value === '' || str_contains($value, ':') || !mb_check_encoding($value, 'UTF-8') || preg_match('/[\x00-\x1F\x7F]/', $value) === 1) {
+                throw new \InvalidArgumentException("totpUri(): {$name} must be non-empty valid UTF-8 with no ':' and no control character.");
+            }
+        }
+
+        $uri = 'otpauth://totp/' . rawurlencode($issuer) . ':' . rawurlencode($account)
+            . '?secret=' . Parser::base32Encode($key) . '&issuer=' . rawurlencode($issuer);
+        if ($algorithm !== 'sha1') {
+            $uri .= '&algorithm=' . strtoupper($algorithm);
+        }
+        if ($digits !== 6) {
+            $uri .= '&digits=' . $digits;
+        }
+        if ($period !== 30) {
+            $uri .= '&period=' . $period;
+        }
+
+        return $uri;
+    }
+
+    /**
+     * The TOTP code (RFC 6238) of $secret at time $now: HOTP (RFC 4226) of the time step
+     * floor($now / period), T0 = 0.
+     *
+     * Options:
+     * - algorithm: "sha1" (default), "sha256" or "sha512" (case-insensitive);
+     * - digits: 6 (default) to 8;
+     * - period: the time step in seconds, 30 (default); 1 to 3600.
+     *
+     * @param string $secret Base32 secret (case-insensitive, padding optional), 16 to 64 bytes decoded
+     * @param int|null $now Unix time (>= 0); NULL is now
+     * @param array{algorithm?: string, digits?: int, period?: int} $options
+     *
+     * @throws \InvalidArgumentException For an invalid secret, option or $now
+     * @return string Exactly `digits` ASCII digits
+     */
+    public static function totpCode(#[\SensitiveParameter] string $secret, ?int $now = null, array $options = []): string {
+        $key = self::totpKey($secret, __FUNCTION__);
+        [$algorithm, $digits, $period] = self::totpOptions($options, __FUNCTION__);
+        $now ??= time();
+        if ($now < 0) {
+            throw new \InvalidArgumentException("totpCode(): \$now must be 0 or more; {$now} given.");
+        }
+
+        // A division only: any $now >= 0 is safe here. verifyTotp() adds the window, hence its bound.
+        return self::hotp($key, intdiv($now, $period), $digits, $algorithm);
+    }
+
+    /**
+     * Checks a TOTP code the user typed and returns the TIME STEP it matched, or FALSE.
+     *
+     * The codes of the current step and of $window steps before and after it are accepted (clock
+     * drift, the seconds the user took). Each one is compared in constant time, all of them always.
+     *
+     * REPLAY: a code stays valid for its whole step (and the window), so an observed code could be
+     * sent again. Store the returned step with the user and pass it back as $lastUsedStep: any step
+     * <= $lastUsedStep is refused, so each code works once and an older one never works again.
+     *
+     * ```php
+     * $step = Security::verifyTotp($input, $secret, 1, $user['totp_last_step']);
+     * if ($step === false) { ... refuse, count the attempt (RateLimiter) }
+     * $db->execute('UPDATE users SET totp_last_step = ? WHERE id = ? AND (totp_last_step IS NULL OR totp_last_step < ?)', [$step, $user['id'], $step]);
+     * // 0 rows affected: a concurrent request used this code first — refuse
+     * ```
+     *
+     * Rate-limit attempts: a 6-digit code is 1 in a million per try, times the 3 steps of the
+     * default window.
+     *
+     * @param mixed $code What the user sent. A string of exactly `digits` ASCII digits, spaces and
+     *                    other ASCII whitespace ignored ("123 456"); an int is accepted as the
+     *                    number it is (a JSON number has lost its leading zeros: 12345 is "012345").
+     *                    Anything else — another type, other characters, the wrong length — is FALSE.
+     * @param string $secret Base32 secret, as for totpCode()
+     * @param int $window Steps accepted on each side of the current one, 0 to 10. RFC 6238 advises
+     *                    at most one step of network delay: the default 1 accepts 3 codes.
+     * @param int|null $lastUsedStep The step returned by the last successful verification, or NULL
+     * @param int|null $now Unix time, 0 to 999999999999 (the year 33658); NULL is now
+     * @param array{algorithm?: string, digits?: int, period?: int} $options As for totpCode()
+     *
+     * @throws \InvalidArgumentException For the caller's mistakes only: an invalid secret, option,
+     *                                   $window or $now (outside 0..999999999999). Never for the code.
+     * @return int|false The matched time step (> $lastUsedStep), or FALSE
+     */
+    public static function verifyTotp(#[\SensitiveParameter] mixed $code, #[\SensitiveParameter] string $secret, int $window = 1, ?int $lastUsedStep = null, ?int $now = null, array $options = []): int|false {
+        $key = self::totpKey($secret, __FUNCTION__);
+        [$algorithm, $digits, $period] = self::totpOptions($options, __FUNCTION__);
+        if ($window < 0 || $window > self::TOTP_MAX_WINDOW) {
+            throw new \InvalidArgumentException("verifyTotp(): \$window must be between 0 and " . self::TOTP_MAX_WINDOW . "; {$window} given.");
+        }
+        $now ??= time();
+        if ($now < 0 || $now > self::TOTP_MAX_NOW) {
+            throw new \InvalidArgumentException("verifyTotp(): \$now must be between 0 and " . self::TOTP_MAX_NOW . "; {$now} given.");
+        }
+
+        if (is_int($code)) {
+            if ($code < 0 || $code >= 10 ** $digits) {
+                return false;
+            }
+            $code = str_pad((string) $code, $digits, '0', STR_PAD_LEFT);
+        } elseif (is_string($code) && strlen($code) <= 64) {
+            $code = str_replace([' ', "\t", "\n", "\r", "\v", "\f"], '', $code);
+        } else {
+            return false;
+        }
+        if (strlen($code) !== $digits || strspn($code, '0123456789') !== $digits) {
+            return false;
+        }
+
+        $current = intdiv($now, $period);
+        $matched = false;
+        for ($step = $current - $window; $step <= $current + $window; $step++) {
+            if ($step < 0) {
+                continue;
+            }
+            // Every candidate is computed and compared: no early exit.
+            if (hash_equals(self::hotp($key, $step, $digits, $algorithm), $code)
+                && ($lastUsedStep === null || $step > $lastUsedStep)) {
+                $matched = $step;
+            }
+        }
+
+        return $matched;
+    }
+
+    /**
+     * Decodes and checks a TOTP secret.
+     *
+     * @throws \InvalidArgumentException
+     */
+    private static function totpKey(#[\SensitiveParameter] string $secret, string $method): string {
+        try {
+            $key = Parser::base32Decode($secret);
+        } catch (\InvalidArgumentException $e) {
+            throw new \InvalidArgumentException("{$method}(): the secret is not valid RFC 4648 base32.", 0, $e);
+        }
+        if (strlen($key) < self::TOTP_MIN_SECRET_BYTES || strlen($key) > self::TOTP_MAX_SECRET_BYTES) {
+            throw new \InvalidArgumentException(
+                "{$method}(): the secret must decode to " . self::TOTP_MIN_SECRET_BYTES . " to " . self::TOTP_MAX_SECRET_BYTES
+                . " bytes (RFC 4226 requires at least 128 bits); " . strlen($key) . " given."
+            );
+        }
+
+        return $key;
+    }
+
+    /**
+     * Validates TOTP options.
+     *
+     * @throws \InvalidArgumentException
+     * @return array{0: string, 1: int, 2: int} [algorithm (lowercase), digits, period]
+     */
+    private static function totpOptions(array $options, string $method): array {
+        $unknown = array_diff(array_map('strval', array_keys($options)), ['algorithm', 'digits', 'period']);
+        if ($unknown !== []) {
+            throw new \InvalidArgumentException("{$method}(): unknown option(s) " . json_encode(array_values($unknown)) . "; the TOTP options are algorithm, digits and period.");
+        }
+
+        $algorithm = $options['algorithm'] ?? 'sha1';
+        if (!is_string($algorithm) || !in_array(strtolower($algorithm), ['sha1', 'sha256', 'sha512'], true)) {
+            throw new \InvalidArgumentException("{$method}(): algorithm must be 'sha1', 'sha256' or 'sha512'.");
+        }
+        $digits = $options['digits'] ?? 6;
+        if (!is_int($digits) || $digits < 6 || $digits > 8) {
+            throw new \InvalidArgumentException("{$method}(): digits must be an int between 6 and 8.");
+        }
+        $period = $options['period'] ?? 30;
+        if (!is_int($period) || $period < 1 || $period > 3600) {
+            throw new \InvalidArgumentException("{$method}(): period must be an int between 1 and 3600 seconds.");
+        }
+
+        return [strtolower($algorithm), $digits, $period];
+    }
+
+    /**
+     * HOTP (RFC 4226 section 5.3): HMAC of the 8-byte big-endian counter, dynamic truncation, the
+     * last $digits decimal digits.
+     */
+    private static function hotp(#[\SensitiveParameter] string $key, int $counter, int $digits, string $algorithm): string {
+        $mac = hash_hmac($algorithm, pack('J', $counter), $key, true);
+        $offset = ord($mac[strlen($mac) - 1]) & 0x0F;
+        $binary = ((ord($mac[$offset]) & 0x7F) << 24)
+            | (ord($mac[$offset + 1]) << 16)
+            | (ord($mac[$offset + 2]) << 8)
+            | ord($mac[$offset + 3]);
+
+        return str_pad((string) ($binary % (10 ** $digits)), $digits, '0', STR_PAD_LEFT);
+    }
+
+    // =============================================================================================
+    // Signed tokens and CSRF tokens
+    // =============================================================================================
+
+    /** Longest token verifyToken() looks at, in bytes; signToken() refuses to make a longer one. */
+    private const SIGNED_TOKEN_MAX_BYTES = 4096;
+
+    /** Number.MAX_SAFE_INTEGER: exp must stay exact for a JavaScript verifier. */
+    private const JS_MAX_SAFE_INTEGER = 9007199254740991;
+
+    /**
+     * json_decode() depth for a token payload. Parser::canonicalJson() writes at most 512 nested
+     * arrays/objects, and json_decode() counts one level more than there are containers ("[]"
+     * needs depth 2): 513 reads back every payload signToken() can issue, and nothing deeper.
+     */
+    private const SIGNED_TOKEN_JSON_DEPTH = 513;
+
+    /**
+     * HKDF info prefix of the signToken()/verifyToken() key: "signed-token|{purpose}" (empty salt,
+     * 32 bytes). Outside deriveSubkey()'s "subkey|" namespace, so no subkey is ever this key.
+     */
+    private const SIGNED_TOKEN_INFO = 'signed-token|';
+
+    /**
+     * HKDF info prefix of the CSRF key: "csrf-token|{sha256 hex of the session id}" (empty salt,
+     * 32 bytes). Outside deriveSubkey()'s "subkey|" namespace; never handed out.
+     */
+    private const CSRF_TOKEN_INFO = 'csrf-token|';
+
+    /** Lifetime written into every CSRF token (one week): the most verifyCsrfToken() accepts. */
+    private const CSRF_TOKEN_LIFETIME = 604800;
+
+    /**
+     * A signed, expiring token carrying claims — stateless and verifiable by another service that
+     * holds only the token key of $purpose (signedTokenKeys(); e.g. an edge worker in JavaScript),
+     * never the master key:
+     *
+     *     v1.{kid}.{payload}.{sig}
+     *
+     * - kid: keyId() of the master key that signed (16 hex), so verifyToken() with a Keyring finds
+     *   the key after a rotation;
+     * - payload: base64url (RFC 4648 section 5, no padding) of Parser::canonicalJson() of the claims
+     *   plus "iat" (issued at, = $now) and "exp" (expiry, = $now + $ttlSeconds), unix seconds;
+     * - sig: base64url (no padding) of HMAC-SHA256 over the ASCII text "v1.{kid}.{payload}", keyed
+     *   with the token key HKDF-SHA256(IKM = the master key, salt "", info
+     *   "signed-token|{$purpose}", 32 bytes) — what signedTokenKeys() hands out. It is not a
+     *   deriveSubkey() subkey, and no subkey ever equals it.
+     *
+     * SECURITY.md gives the verification recipe for JavaScript (WebCrypto) and a fixed test vector.
+     *
+     * The claims are SIGNED, NOT ENCRYPTED: anyone holding the token can read them. Put identifiers
+     * in them, never secrets or personal data you would not show the holder. It is not a JWT (no
+     * header, no algorithm choice to attack), and it cannot be revoked before exp: keep TTLs short
+     * and keep server-side state for what must be revocable.
+     *
+     * @param array<string, mixed> $claims Claim name => value; values as Parser::canonicalJson()
+     *                                     takes them (no floats, integers within ±(2^53 − 1)). Not
+     *                                     "iat" nor "exp", which the library sets. [] is allowed.
+     * @param string|Keyring $key Master key (>= 32 bytes) or keyring; the current key signs
+     * @param string $purpose What the token is for ("session", "download", "invite"): a token made
+     *                        for one purpose never verifies for another. Same rules as
+     *                        generateFormToken()'s purpose: not empty, at most 64 bytes, no NUL.
+     * @param int $ttlSeconds Lifetime, at least 1; exp must not pass 2^53 − 1
+     * @param int|null $now Issue time, unix seconds (>= 0); NULL is now
+     *
+     * @throws \InvalidArgumentException For a short key, an invalid purpose, a TTL out of range, a
+     *                                   negative $now, claims that are a non-empty list or carry
+     *                                   iat/exp, claims canonicalJson() refuses, or a token that
+     *                                   would be longer than 4096 bytes
+     * @return string
+     */
+    public static function signToken(array $claims, #[\SensitiveParameter] string|Keyring $key, string $purpose, int $ttlSeconds, ?int $now = null): string {
+        $keyring = self::keyring($key);
+        self::assertTokenPurpose($purpose, __FUNCTION__);
+
+        return self::signTokenWith(
+            $claims,
+            $keyring->currentId(),
+            self::signedTokenKey($keyring->currentKey(), $purpose),
+            $ttlSeconds,
+            $now,
+            __FUNCTION__
+        );
+    }
+
+    /**
+     * The claims of a token made by signToken() for $purpose, or NULL — never an exception — for
+     * whatever a client can send: not a string, longer than 4096 bytes, malformed, a key id the
+     * keyring does not hold, a wrong signature (forged, tampered, another purpose, another key),
+     * issued in the future, or expired.
+     *
+     * The signature is checked (hash_equals on its canonical text) BEFORE the payload is decoded,
+     * so a forged token never reaches the JSON parser. A token is valid while
+     * iat - $leewaySeconds <= $now < exp + $leewaySeconds. Every token signToken() issues is read
+     * back (its JSON nests at most 512 levels, as Parser::canonicalJson() writes it); an authentic
+     * payload that is not such JSON, signed by a holder of the token key, is NULL too.
+     *
+     * @param mixed $token What the client sent
+     * @param string|Keyring $key Master key or keyring: the key named by the token's kid verifies,
+     *                            so tokens signed before a rotation verify while the old key is in
+     *                            the keyring
+     * @param string $purpose As given to signToken()
+     * @param int|null $now Unix time (>= 0); NULL is now
+     * @param int $leewaySeconds Clock skew tolerated on iat and exp between signer and verifier, >= 0
+     *
+     * @throws \InvalidArgumentException For the caller's mistakes only: a short key, an invalid
+     *                                   purpose, a negative leeway or $now
+     * @return array<string, mixed>|null The claims, "iat" and "exp" (ints) included
+     */
+    public static function verifyToken(#[\SensitiveParameter] mixed $token, #[\SensitiveParameter] string|Keyring $key, string $purpose, ?int $now = null, int $leewaySeconds = 0): ?array {
+        $keyring = self::keyring($key);
+        self::assertTokenPurpose($purpose, __FUNCTION__);
+        if ($leewaySeconds < 0) {
+            throw new \InvalidArgumentException("verifyToken(): \$leewaySeconds must be 0 or more; {$leewaySeconds} given.");
+        }
+        $now ??= time();
+        if ($now < 0) {
+            throw new \InvalidArgumentException("verifyToken(): \$now must be 0 or more; {$now} given.");
+        }
+
+        return self::verifyTokenWith(
+            $token,
+            $keyring,
+            static fn (#[\SensitiveParameter] string $masterKey): string => self::signedTokenKey($masterKey, $purpose),
+            $now,
+            $leewaySeconds
+        );
+    }
+
+    /**
+     * The keys another service needs to verify signToken() tokens of $purpose without the master
+     * key — an edge worker, another backend — one per key of the keyring, so tokens signed before
+     * a key rotation keep verifying there too:
+     *
+     *     kid => HKDF-SHA256(IKM = master key, salt "", info "signed-token|{$purpose}", 32 bytes)
+     *
+     * kid is the keyId() of that master key: the second part of every token it signed. Hand the
+     * map over hex-encoded, e.g. `json_encode(array_map('bin2hex', Security::signedTokenKeys($keys,
+     * 'session')))`, and refresh it after every rotation: SECURITY.md has the JavaScript (WebCrypto)
+     * verifier that takes exactly that JSON.
+     *
+     * A TOKEN KEY ALSO SIGNS. The MAC is symmetric: whoever holds the key of a kid can issue tokens
+     * of $purpose that verifyToken() accepts. Treat the map as a secret, hand each service only the
+     * purposes it must verify, and never put it in code sent to a browser. A key of one purpose
+     * says nothing about the token key of another purpose, the CSRF keys, the master key or any
+     * deriveSubkey() subkey.
+     *
+     * @param string|Keyring $key Master key (>= 32 bytes) or keyring
+     * @param string $purpose As given to signToken()
+     *
+     * @throws \InvalidArgumentException For a short key or an invalid purpose (signToken()'s rules)
+     * @return array<int|string, string> Key id => raw 32-byte key, for every key of the keyring,
+     *                                   the current key first. An all-digit id is an INT key (PHP's
+     *                                   array semantics, see keyId()): compare with (string) $kid.
+     *                                   json_encode() writes every id back as a string.
+     */
+    public static function signedTokenKeys(#[\SensitiveParameter] string|Keyring $key, string $purpose): array {
+        $keyring = self::keyring($key);
+        self::assertTokenPurpose($purpose, __FUNCTION__);
+
+        $keys = [];
+        foreach ($keyring->all() as $kid => $masterKey) {
+            $keys[$kid] = self::signedTokenKey($masterKey, $purpose);
+        }
+
+        return $keys;
+    }
+
+    /** The signToken() key of $purpose under one master key (see SIGNED_TOKEN_INFO). */
+    private static function signedTokenKey(#[\SensitiveParameter] string $masterKey, string $purpose): string {
+        return self::deriveKey($masterKey, 32, '', self::SIGNED_TOKEN_INFO . $purpose);
+    }
+
+    /**
+     * A CSRF token bound to the user's session — OWASP's "signed double-submit cookie" pattern,
+     * without the cookie: put it in the page (a hidden field, a meta tag for fetch()) and check the
+     * submitted copy with verifyCsrfToken() against the same session.
+     *
+     * It is a signToken()-format token ("v1.{kid}.{payload}.{sig}") whose claims are only iat, exp
+     * (iat + one week) and a random nonce, signed with a key derived from the master key AND the
+     * session id — HKDF-SHA256(master key, salt "", info "csrf-token|{sha256 hex of the session
+     * id}", 32 bytes), an internal key that is never handed out and that no deriveSubkey() purpose
+     * reproduces. So:
+     * - it does NOT reveal the session id (which must never appear in HTML): the id is only an
+     *   input of the key derivation;
+     * - it fails for any other session: another session id is another key;
+     * - every call gives a different token (the nonce), which also defeats BREACH-style
+     *   compression attacks on a page that reflects input.
+     *
+     * Contrast with generateFormToken(): ANYONE can load the page and obtain a valid form token,
+     * so a form token only proves "came through the page, not too fast, not too old". A CSRF token
+     * proves the request was made by a page rendered for THIS session, which a foreign site cannot
+     * obtain. Regenerating the session id (as you should at login) invalidates the tokens issued
+     * before it: render fresh ones.
+     *
+     * @param string $sessionId The current session id (session_id()), not empty
+     * @param string|Keyring $key Master key (>= 32 bytes) or keyring; the current key signs
+     * @param int|null $now Issue time, unix seconds (>= 0); NULL is now
+     *
+     * @throws \InvalidArgumentException For an empty session id, a short key or a negative $now
+     * @throws \Exception When no cryptographically strong RNG is available
+     * @return string
+     */
+    public static function generateCsrfToken(#[\SensitiveParameter] string $sessionId, #[\SensitiveParameter] string|Keyring $key, ?int $now = null): string {
+        $keyring = self::keyring($key);
+        self::assertSessionId($sessionId, __FUNCTION__);
+
+        return self::signTokenWith(
+            ['n' => self::base64UrlNoPad(self::secureRandomBytes(16))],
+            $keyring->currentId(),
+            self::csrfKey($keyring->currentKey(), $sessionId),
+            self::CSRF_TOKEN_LIFETIME,
+            $now,
+            __FUNCTION__
+        );
+    }
+
+    /**
+     * Whether $token was made by generateCsrfToken() for THIS session, under any key of the keyring,
+     * and is at most $maxAgeSeconds old (and not from the future). FALSE — never an exception —
+     * for whatever a client can send: no token, a malformed or forged one, one made for another
+     * session or before the session id was regenerated, one too old.
+     *
+     * Check it on every state-changing request (POST/PUT/PATCH/DELETE), together with
+     * HTTP::isSameSiteRequest().
+     *
+     * @param mixed $token What the client sent
+     * @param string $sessionId The current session id, not empty
+     * @param string|Keyring $key Master key or keyring
+     * @param int $maxAgeSeconds The oldest token accepted, 1 to 604800 (one week, the lifetime
+     *                           written into every token, which is itself exclusive: a token is
+     *                           never accepted 604800 seconds or more after it was made)
+     * @param int|null $now Unix time (>= 0); NULL is now
+     *
+     * @throws \InvalidArgumentException For the caller's mistakes only: an empty session id, a short
+     *                                   key, $maxAgeSeconds out of range or a negative $now
+     * @return bool
+     */
+    public static function verifyCsrfToken(#[\SensitiveParameter] mixed $token, #[\SensitiveParameter] string $sessionId, #[\SensitiveParameter] string|Keyring $key, int $maxAgeSeconds = 43200, ?int $now = null): bool {
+        $keyring = self::keyring($key);
+        self::assertSessionId($sessionId, __FUNCTION__);
+        if ($maxAgeSeconds < 1 || $maxAgeSeconds > self::CSRF_TOKEN_LIFETIME) {
+            throw new \InvalidArgumentException("verifyCsrfToken(): \$maxAgeSeconds must be between 1 and " . self::CSRF_TOKEN_LIFETIME . "; {$maxAgeSeconds} given.");
+        }
+        $now ??= time();
+        if ($now < 0) {
+            throw new \InvalidArgumentException("verifyCsrfToken(): \$now must be 0 or more; {$now} given.");
+        }
+
+        $claims = self::verifyTokenWith(
+            $token,
+            $keyring,
+            static fn (#[\SensitiveParameter] string $masterKey): string => self::csrfKey($masterKey, $sessionId),
+            $now,
+            0
+        );
+
+        return $claims !== null && $now - $claims['iat'] <= $maxAgeSeconds;
+    }
+
+    /** The CSRF key of one session under one master key (see CSRF_TOKEN_INFO). */
+    private static function csrfKey(#[\SensitiveParameter] string $masterKey, #[\SensitiveParameter] string $sessionId): string {
+        return self::deriveKey($masterKey, 32, '', self::CSRF_TOKEN_INFO . hash('sha256', $sessionId));
+    }
+
+    /** @throws \InvalidArgumentException For an empty session id (no session was started). */
+    private static function assertSessionId(#[\SensitiveParameter] string $sessionId, string $method): void {
+        if ($sessionId === '') {
+            throw new \InvalidArgumentException("{$method}(): the session id is empty (was the session started?).");
+        }
+    }
+
+    /**
+     * Builds a "v1.{kid}.{payload}.{sig}" token under the given MAC key.
+     *
+     * @throws \InvalidArgumentException
+     */
+    private static function signTokenWith(array $claims, string $kid, #[\SensitiveParameter] string $macKey, int $ttlSeconds, ?int $now, string $method): string {
+        if (array_key_exists('iat', $claims) || array_key_exists('exp', $claims)) {
+            throw new \InvalidArgumentException("{$method}(): the claims must not carry 'iat' or 'exp': the library sets them.");
+        }
+        if ($claims !== [] && array_is_list($claims)) {
+            throw new \InvalidArgumentException("{$method}(): the claims must be an associative array (claim name => value), not a list.");
+        }
+        $now ??= time();
+        if ($now < 0) {
+            throw new \InvalidArgumentException("{$method}(): \$now must be 0 or more; {$now} given.");
+        }
+        if ($ttlSeconds < 1 || $ttlSeconds > self::JS_MAX_SAFE_INTEGER - $now) {
+            throw new \InvalidArgumentException("{$method}(): \$ttlSeconds must be at least 1, and exp (now + TTL) at most 2^53 - 1; {$ttlSeconds} given.");
+        }
+
+        $claims['iat'] = $now;
+        $claims['exp'] = $now + $ttlSeconds;
+        try {
+            $json = Parser::canonicalJson($claims);
+        } catch (\InvalidArgumentException $e) {
+            throw new \InvalidArgumentException("{$method}(): the claims cannot be serialized: " . $e->getMessage(), 0, $e);
+        }
+
+        $signed = 'v1.' . $kid . '.' . self::base64UrlNoPad($json);
+        $token = $signed . '.' . self::base64UrlNoPad(hash_hmac('sha256', $signed, $macKey, true));
+        if (strlen($token) > self::SIGNED_TOKEN_MAX_BYTES) {
+            throw new \InvalidArgumentException(
+                "{$method}(): the token would be " . strlen($token) . " bytes, over the " . self::SIGNED_TOKEN_MAX_BYTES . " a verifier accepts; carry fewer claims."
+            );
+        }
+
+        return $token;
+    }
+
+    /**
+     * Verifies a "v1.{kid}.{payload}.{sig}" token: MAC first, then the JSON, then the times.
+     *
+     * @param \Closure(string): string $macKeyFor Master key => the key that signs this kind of token
+     *
+     * @return array<string, mixed>|null
+     */
+    private static function verifyTokenWith(#[\SensitiveParameter] mixed $token, #[\SensitiveParameter] Keyring $keyring, \Closure $macKeyFor, int $now, int $leeway): ?array {
+        if (!is_string($token) || strlen($token) > self::SIGNED_TOKEN_MAX_BYTES
+            || preg_match('/\Av1\.([0-9a-f]{16})\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]{43})\z/', $token, $match) !== 1) {
+            return null;
+        }
+        $masterKey = $keyring->get($match[1]);
+        if ($masterKey === null) {
+            return null;
+        }
+
+        // The signature's canonical text is compared: a re-spelled signature (other trailing bits
+        // in its last character) is refused, so one token has exactly one accepted spelling.
+        $signed = 'v1.' . $match[1] . '.' . $match[2];
+        if (!hash_equals(self::base64UrlNoPad(hash_hmac('sha256', $signed, $macKeyFor($masterKey), true)), $match[3])) {
+            return null;
+        }
+
+        // Authentic from here on: only now is the payload decoded.
+        $json = base64_decode(strtr($match[2], '-_', '+/'), true);
+        if ($json === false) {
+            return null;
+        }
+        try {
+            $claims = json_decode($json, true, self::SIGNED_TOKEN_JSON_DEPTH, JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING);
+        } catch (\JsonException) {
+            return null;
+        }
+        if (!is_array($claims) || !isset($claims['iat'], $claims['exp']) || !is_int($claims['iat']) || !is_int($claims['exp'])) {
+            return null;
+        }
+        if ($claims['iat'] > $now + $leeway || $now >= $claims['exp'] + $leeway) {
+            return null;
+        }
+
+        return $claims;
+    }
+
+    // =============================================================================================
+    // Webhook signatures (Standard Webhooks)
+    // =============================================================================================
+
+    /** Prefix of a Standard Webhooks symmetric secret. */
+    private const WEBHOOK_SECRET_PREFIX = 'whsec_';
+
+    /** Standard Webhooks: a symmetric key is 24 (192 bits) to 64 bytes (512 bits). */
+    private const WEBHOOK_MIN_KEY_BYTES = 24;
+    private const WEBHOOK_MAX_KEY_BYTES = 64;
+
+    /** Longest webhook-signature header verifyWebhook() looks at, in bytes. */
+    private const WEBHOOK_MAX_SIGNATURE_HEADER_BYTES = 4096;
+
+    /** Largest webhook timestamp accepted: 12 digits (year 33658). */
+    private const WEBHOOK_MAX_TIMESTAMP = 999999999999;
+
+    /**
+     * A new webhook signing secret in the Standard Webhooks format: "whsec_" + base64 of $bytes
+     * random bytes. Give it to the receiver once; both sides sign/verify with signWebhook() /
+     * verifyWebhook() (or any Standard Webhooks library).
+     *
+     * @param int $bytes Key bytes, 24 to 64 (the spec's range)
+     *
+     * @throws \InvalidArgumentException For $bytes outside 24..64
+     * @throws \Exception When no cryptographically strong RNG is available
+     * @return string
+     */
+    public static function generateWebhookSecret(int $bytes = 32): string {
+        if ($bytes < self::WEBHOOK_MIN_KEY_BYTES || $bytes > self::WEBHOOK_MAX_KEY_BYTES) {
+            throw new \InvalidArgumentException(
+                "generateWebhookSecret(): \$bytes must be between " . self::WEBHOOK_MIN_KEY_BYTES . " and " . self::WEBHOOK_MAX_KEY_BYTES . "; {$bytes} given."
+            );
+        }
+
+        return self::WEBHOOK_SECRET_PREFIX . base64_encode(self::secureRandomBytes($bytes));
+    }
+
+    /**
+     * The webhook-signature header value for one message, per the Standard Webhooks spec
+     * (https://www.standardwebhooks.com): "v1," + base64 of HMAC-SHA256 over
+     * "{msgId}.{timestamp}.{payload}", keyed with the base64-decoded part of the secret.
+     *
+     * Send it with the headers webhook-id: {msgId} and webhook-timestamp: {timestamp}, and the
+     * payload as the exact body. During a secret rotation, send one signature per secret joined by
+     * a space: `signWebhook(…, $new) . ' ' . signWebhook(…, $old)`.
+     *
+     * @param string $msgId Unique message id, the same on every retry of the message: 1 to 256
+     *                      printable ASCII characters, no "." (the spec forbids it: the signed
+     *                      content is dot-separated)
+     * @param int $timestamp Unix time of this attempt, 0 to 999999999999
+     * @param string $payload The exact body bytes sent
+     * @param string $secret "whsec_" + base64 of a 24..64-byte key
+     *
+     * @throws \InvalidArgumentException For an invalid $msgId, $timestamp or $secret
+     * @return string "v1,{base64}"
+     */
+    public static function signWebhook(string $msgId, int $timestamp, string $payload, #[\SensitiveParameter] string $secret): string {
+        $key = self::webhookKey($secret, __FUNCTION__);
+        if (!self::isWebhookMsgId($msgId)) {
+            throw new \InvalidArgumentException("signWebhook(): \$msgId must be 1 to 256 printable ASCII characters with no '.'.");
+        }
+        if ($timestamp < 0 || $timestamp > self::WEBHOOK_MAX_TIMESTAMP) {
+            throw new \InvalidArgumentException("signWebhook(): \$timestamp must be between 0 and " . self::WEBHOOK_MAX_TIMESTAMP . "; {$timestamp} given.");
+        }
+
+        return 'v1,' . base64_encode(hash_hmac('sha256', "{$msgId}.{$timestamp}.{$payload}", $key, true));
+    }
+
+    /**
+     * Whether a received webhook is authentic and fresh, per the Standard Webhooks spec: TRUE when
+     * any "v1," signature of the space-separated webhook-signature header matches any of $secrets
+     * (several secrets: a rotation in progress) and the timestamp is within $toleranceSeconds of
+     * $now. Other signature versions in the header (e.g. "v1a," asymmetric) are skipped.
+     *
+     * FALSE — never an exception — for anything the sender controls: a missing or malformed
+     * header, id or timestamp, a stale or future timestamp, a wrong signature. Pass the RAW body,
+     * exactly as received (`file_get_contents('php://input')`): a body parsed and re-encoded as
+     * JSON no longer matches.
+     *
+     * The tolerance stops REPLAY of an old message only; within it, deduplicate on the
+     * webhook-id (process each id once).
+     *
+     * @param mixed $msgId The webhook-id header
+     * @param mixed $timestamp The webhook-timestamp header (decimal unix seconds, or an int)
+     * @param string $payload The raw request body
+     * @param mixed $signatureHeader The webhook-signature header
+     * @param string|string[] $secrets One "whsec_…" secret or a non-empty list of them
+     * @param int $toleranceSeconds Largest difference between the timestamp and $now, >= 0
+     *                              (default 5 minutes)
+     * @param int|null $now Unix time (>= 0); NULL is now
+     *
+     * @throws \InvalidArgumentException For the receiver's own mistakes only: an invalid or missing
+     *                                   secret, a negative tolerance or $now
+     * @return bool
+     */
+    public static function verifyWebhook(mixed $msgId, mixed $timestamp, string $payload, mixed $signatureHeader, #[\SensitiveParameter] string|array $secrets, int $toleranceSeconds = 300, ?int $now = null): bool {
+        $secrets = (is_array($secrets) ? $secrets : [$secrets]);
+        if ($secrets === []) {
+            throw new \InvalidArgumentException("verifyWebhook(): at least one secret is required.");
+        }
+        $keys = [];
+        foreach ($secrets as $secret) {
+            if (!is_string($secret)) {
+                throw new \InvalidArgumentException("verifyWebhook(): every secret must be a string; " . get_debug_type($secret) . " given.");
+            }
+            $keys[] = self::webhookKey($secret, __FUNCTION__);
+        }
+        if ($toleranceSeconds < 0) {
+            throw new \InvalidArgumentException("verifyWebhook(): \$toleranceSeconds must be 0 or more; {$toleranceSeconds} given.");
+        }
+        $now ??= time();
+        if ($now < 0) {
+            throw new \InvalidArgumentException("verifyWebhook(): \$now must be 0 or more; {$now} given.");
+        }
+
+        if (!is_string($msgId) || !self::isWebhookMsgId($msgId)) {
+            return false;
+        }
+        if (is_string($timestamp) && preg_match('/\A(?:0|[1-9][0-9]{0,11})\z/', $timestamp) === 1) {
+            $timestamp = (int) $timestamp;
+        }
+        if (!is_int($timestamp) || $timestamp < 0 || $timestamp > self::WEBHOOK_MAX_TIMESTAMP || abs($now - $timestamp) > $toleranceSeconds) {
+            return false;
+        }
+        if (!is_string($signatureHeader) || strlen($signatureHeader) > self::WEBHOOK_MAX_SIGNATURE_HEADER_BYTES) {
+            return false;
+        }
+
+        $content = "{$msgId}.{$timestamp}.{$payload}";
+        $expected = [];
+        foreach ($keys as $key) {
+            $expected[] = base64_encode(hash_hmac('sha256', $content, $key, true));
+        }
+
+        // Every signature is compared with every expected value: no early exit.
+        $valid = false;
+        foreach (explode(' ', $signatureHeader) as $entry) {
+            if (!str_starts_with($entry, 'v1,')) {
+                continue;
+            }
+            $signature = substr($entry, 3);
+            foreach ($expected as $candidate) {
+                $valid = hash_equals($candidate, $signature) || $valid;
+            }
+        }
+
+        return $valid;
+    }
+
+    /**
+     * The key bytes of a "whsec_{base64}" secret. Surrounding whitespace (a newline from a secrets
+     * file) is ignored; the base64 must be canonical (padding optional).
+     *
+     * @throws \InvalidArgumentException
+     */
+    private static function webhookKey(#[\SensitiveParameter] string $secret, string $method): string {
+        $secret = trim($secret);
+        $encoded = substr($secret, strlen(self::WEBHOOK_SECRET_PREFIX));
+        $key = (str_starts_with($secret, self::WEBHOOK_SECRET_PREFIX) ? base64_decode($encoded, true) : false);
+        if ($key === false || ($encoded !== base64_encode($key) && $encoded !== rtrim(base64_encode($key), '='))) {
+            throw new \InvalidArgumentException("{$method}(): a webhook secret is 'whsec_' followed by base64, as generateWebhookSecret() makes it.");
+        }
+        if (strlen($key) < self::WEBHOOK_MIN_KEY_BYTES || strlen($key) > self::WEBHOOK_MAX_KEY_BYTES) {
+            throw new \InvalidArgumentException(
+                "{$method}(): a webhook key must be " . self::WEBHOOK_MIN_KEY_BYTES . " to " . self::WEBHOOK_MAX_KEY_BYTES . " bytes; " . strlen($key) . " given."
+            );
+        }
+
+        return $key;
+    }
+
+    /** A webhook-id: 1 to 256 printable ASCII characters, no "." (Standard Webhooks forbids it). */
+    private static function isWebhookMsgId(string $msgId): bool {
+        return preg_match('/\A[\x21-\x2D\x2F-\x7E]{1,256}\z/', $msgId) === 1;
+    }
+
+    // =============================================================================================
+    // PKCE (RFC 7636)
+    // =============================================================================================
+
+    /**
+     * A PKCE code_verifier (RFC 7636 section 4.1): base64url, without padding, of $bytes random
+     * bytes — 43 characters for the default 32 bytes, 128 for 96. Keep it (session) until the token
+     * request; send pkceChallenge($verifier) in the authorization request.
+     *
+     * @param int $bytes 32 to 96, so that the verifier is 43 to 128 characters as the RFC requires
+     *
+     * @throws \InvalidArgumentException For $bytes outside 32..96
+     * @throws \Exception When no cryptographically strong RNG is available
+     * @return string
+     */
+    public static function generatePkceVerifier(int $bytes = 32): string {
+        if ($bytes < 32 || $bytes > 96) {
+            throw new \InvalidArgumentException("generatePkceVerifier(): \$bytes must be between 32 and 96 (a 43- to 128-character verifier); {$bytes} given.");
+        }
+
+        return self::base64UrlNoPad(self::secureRandomBytes($bytes));
+    }
+
+    /**
+     * The S256 code_challenge of a verifier: BASE64URL(SHA256(ASCII(verifier))), no padding
+     * (RFC 7636 section 4.2). The "plain" method is not offered: it protects nothing once the
+     * authorization request is seen.
+     *
+     * @param string $verifier A code_verifier: 43 to 128 characters of [A-Za-z0-9-._~]
+     *
+     * @throws \InvalidArgumentException For a verifier the RFC does not allow
+     * @return string 43 base64url characters
+     */
+    public static function pkceChallenge(#[\SensitiveParameter] string $verifier): string {
+        if (!self::isPkceVerifier($verifier)) {
+            throw new \InvalidArgumentException("pkceChallenge(): a code_verifier is 43 to 128 characters of [A-Za-z0-9-._~] (RFC 7636 section 4.1).");
+        }
+
+        return self::base64UrlNoPad(hash('sha256', $verifier, true));
+    }
+
+    /**
+     * The server side of PKCE: whether the code_verifier of a token request matches the S256
+     * code_challenge stored with the authorization code, compared in constant time. FALSE — never
+     * an exception — for a verifier of the wrong charset or length, a non-string, or a stored
+     * challenge that is not a string of 43 base64url characters (it came from the client too):
+     * NULL when the client sent none, an array from "code_challenge[]=", anything else.
+     *
+     * @param mixed $verifier The code_verifier the client sent
+     * @param mixed $challenge The code_challenge stored at the authorization request (S256), as it
+     *                         was stored
+     *
+     * @return bool
+     */
+    public static function verifyPkce(#[\SensitiveParameter] mixed $verifier, mixed $challenge): bool {
+        if (!is_string($verifier) || !self::isPkceVerifier($verifier)
+            || !is_string($challenge) || preg_match('/\A[A-Za-z0-9_-]{43}\z/', $challenge) !== 1) {
+            return false;
+        }
+
+        return hash_equals(self::base64UrlNoPad(hash('sha256', $verifier, true)), $challenge);
+    }
+
+    /** RFC 7636 section 4.1: code-verifier = 43*128unreserved. */
+    private static function isPkceVerifier(#[\SensitiveParameter] string $verifier): bool {
+        return preg_match('/\A[A-Za-z0-9\-._~]{43,128}\z/', $verifier) === 1;
     }
 }

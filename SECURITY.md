@@ -2,7 +2,9 @@
 
 This document records the cryptographic contract of the library and the security-relevant behavior
 of the other helpers. Tests are the PHPUnit suite (`composer test`); the crypto tests live in
-`tests/SecurityTest.php`, `tests/SecurityKeysTest.php` and `tests/SecurityFileEncryptionTest.php`.
+`tests/SecurityTest.php`, `tests/SecurityKeysTest.php` and `tests/SecurityFileEncryptionTest.php`,
+and the token, code, TOTP, webhook and PKCE tests in `tests/Security*Test.php` next to them
+(`SecuritySignedTokenTest`, `SecurityTotpTest`, `SecurityWebhookPkceTest`, …).
 
 > **Breaking changes** were made deliberately — the library is not consumed by any production
 > project, so signatures, formats and behavior changed wherever that closed a real weakness.
@@ -38,8 +40,8 @@ $keys = Keyring::fromBase64(getenv('APP_CRYPTO_KEY'), getenv('APP_CRYPTO_KEY_OLD
 reveals nothing about the key. Given a `Keyring` it returns the id of the current key. The DB and
 local envelopes and the v3 file header carry the id of the key that wrote them. About one key in
 2,000 gets an id made only of decimal digits, which PHP turns into an **int** when it is an array
-key: `Keyring::ids()` and `currentId()` always give strings, but the keys of `Keyring::all()` and
-`generateSearchHashes()` may be ints — compare them as `(string) $id`.
+key: `Keyring::ids()` and `currentId()` always give strings, but the keys of `Keyring::all()`,
+`generateSearchHashes()` and `signedTokenKeys()` may be ints — compare them as `(string) $id`.
 
 **Hygiene.** Every key and plaintext parameter is marked `#[\SensitiveParameter]` — in the public
 methods and in the private helpers they hand the value to, so the frame that throws (a refused
@@ -81,7 +83,9 @@ keys, used only to decrypt what they wrote. Every method that takes `$key` accep
 
 - **Keys are >= 32 bytes.** HKDF cannot add entropy, so the AES-256 paths require a 32-byte master
   key. Derivation is HKDF-SHA256 with **per-domain** `info` labels (`db-cell`, `file-v3`, `local`,
-  `search-hash`, …) so unrelated subsystems never share a key.
+  `search-hash`, `signed-token|…`, `csrf-token|…`, …) so unrelated subsystems never share a key.
+  The public `deriveSubkey()` uses `subkey|{length}|{purpose}`, a prefix no internal label has and
+  nothing else uses, so no purpose reproduces an internal key (see *Subkeys*).
 - **A salt names exactly one key.** A salt is a label, not a secret: at most 64 bytes and no NUL
   byte, on every method. HKDF-Extract is HMAC keyed with the salt, and HMAC NUL-pads a short key and
   hashes a long one, so `"s"` and `"s\0"` (and `S` and `SHA-256(S)` past 64 bytes) would otherwise
@@ -231,8 +235,252 @@ age range) throw.
 - **It is not a session-bound CSRF token.** Anyone can load the page and take a fresh token: it
   stops scripts that post without the page, bots faster than a person and stale pages, not a
   determined client. Pair it with `HTTP::isSameSiteRequest` (foreign pages) and a `RateLimiter`.
+  For a logged-in user, use `generateCsrfToken` (*CSRF tokens* below).
 - **One purpose per form** (`'contact'`, `'signup'`), so a token taken from one form does not
   verify on another. Never the empty purpose: that is the salt of every plain search hash.
+
+### Subkeys — `deriveSubkey`
+
+`deriveSubkey($key, $purpose, $length = 32)` gives another component its **own** key, so the
+master key is never handed out (a service that signs webhooks, a cache that encrypts its entries;
+a verifier of signed tokens gets `signedTokenKeys()` instead):
+
+```
+subkey = HKDF-SHA256(IKM = master key, salt = "" (empty), info = "subkey|{length}|{purpose}", L = length)
+```
+
+- The length is part of the info, so a 16-byte and a 32-byte subkey of one purpose are unrelated
+  (plain HKDF makes the shorter one a prefix of the longer one).
+- **Domain separation.** No derivation the class does internally (`key-id`, `search-hash`,
+  `db-cell`, `local`, `derived-key`, `file-v3|…`, `signed-token|…`, `csrf-token|…`) has an info
+  starting with `subkey|`, and `deriveSubkey` is the only derivation that uses that prefix, so no
+  purpose — any text at all — and no length can reproduce an internal key. There are no reserved
+  purposes. `tests/SecuritySignedTokenTest.php` checks this directly, and reads from the source of
+  `src/Security.php` every call by name to HKDF (`hash_hkdf` or the private `deriveKey`, in any
+  case, qualified or not: the method it is in and its info, constants resolved) and to an HMAC, a
+  hash or another KDF primitive (with what it is keyed with). It also refuses, there and in the
+  rest of `src/`, any reference to `deriveSubkey` but its definition, a KDF named in a string or
+  aliased, and an HKDF call whose info it cannot read. So a derivation added later and called by
+  its name fails the test until it has been checked; a function name assembled at run time is not
+  seen.
+- Purpose: 1 to 128 bytes, no NUL; used as raw bytes, so keep it ASCII if another language derives
+  it too. Length: 16 to 64 bytes. The result is raw bytes: base64- or hex-encode it to hand it over.
+- **A subkey is never a token key.** To let another service verify `signToken` tokens, hand it
+  `signedTokenKeys()` (see *Signed tokens*), not a subkey.
+- It derives from the **current** key of a keyring. For the subkey under a previous key, pass that
+  key: `Security::deriveSubkey($keys->get($oldId), $purpose)`.
+
+### Signed tokens — `signToken` / `verifyToken`
+
+A stateless, expiring token carrying claims, verifiable by a service that holds only the token
+key of its purpose, never the master key. **This format is a contract** (it is verified by
+JavaScript elsewhere):
+
+```
+token     = "v1." kid "." payload "." sig
+kid       = Security::keyId(master key that signed)            16 lowercase hex
+payload   = base64url_nopad( canonicalJson( claims + {"iat": now, "exp": now + ttl} ) )
+sig       = base64url_nopad( HMAC-SHA256( key = token key, message = ASCII "v1." kid "." payload ) )
+token key = HKDF-SHA256(master key, salt "", info "signed-token|{purpose}", 32)
+          = Security::signedTokenKeys(master key, purpose)[kid]
+```
+
+The token key is an internal key, outside `deriveSubkey`'s `subkey|` namespace: no subkey of any
+purpose is a token key.
+
+- `base64url_nopad` is RFC 4648 section 5 (`-` and `_`) without `=`. The JSON is
+  `Parser::canonicalJson()` (RFC 8785, sorted keys, no whitespace, no floats); `iat`/`exp` are unix
+  seconds set by the library — claims that carry them are refused — and `exp` stays within 2^53 − 1.
+- **A token is valid while `iat − leeway <= now < exp + leeway`.** `verifyToken` returns the claims
+  (`iat` and `exp` included) or `null`, never an exception for what a client sends; only the
+  caller's mistakes throw (short key, bad purpose, negative leeway).
+- **The MAC is checked before the JSON is decoded**, by comparing the expected signature TEXT with
+  `hash_equals`: the 43rd character of a signature carries 2 unused bits, and comparing text (not
+  decoded bytes) leaves one accepted spelling per token.
+- **Length cap: 4096 bytes.** `verifyToken` refuses a longer token before any work, and `signToken`
+  refuses to make one. The claims nest at most 512 levels (`canonicalJson`'s limit), and
+  `verifyToken` reads every such payload back: `signToken` never issues a token a verifier drops.
+- **Purpose**: the rules of `generateFormToken`'s purpose (1 to 64 bytes, no NUL). A token made for
+  one purpose never verifies for another: another purpose is another token key.
+- **Rotation**: the kid names the master key, so a `Keyring` verifies tokens signed before a
+  rotation with `get($kid)` for as long as the old key stays in it.
+- **Signed, not encrypted**: the claims are readable by whoever holds the token. Put identifiers in
+  them, not secrets or personal data. Not a JWT (no header, no algorithm to negotiate), and it
+  cannot be revoked before `exp`: keep TTLs short and keep server-side state for what must be
+  revocable.
+
+**Handing a verifier its keys.** `Security::signedTokenKeys($keys, $purpose)` returns
+`kid => token key` (raw 32 bytes) for **every** key of the keyring, current first, so tokens signed
+before a rotation keep verifying on the other side too. Hand the map over hex-encoded, as JSON, and
+hand it over again after every rotation:
+
+```php
+use VD\PHPHelper\Security;
+
+// $keys: your Keyring (or master key). json_encode() writes every kid as a string.
+$edgeKeys = json_encode(array_map('bin2hex', Security::signedTokenKeys($keys, 'session')), JSON_THROW_ON_ERROR);
+// {"<kid>":"<64 hex>", ...} — configure it on the edge service as a secret
+```
+
+- **A token key also signs.** The MAC is symmetric: whoever holds the key of a kid can issue
+  tokens of that purpose that `verifyToken` accepts. Treat the map as a secret, give each service
+  only the purposes it verifies, and never ship it in code sent to a browser.
+- An all-digit kid is an `int` key of the PHP array (see *Key ids*); compare with
+  `(string) $kid`. `json_encode` writes it back as a string.
+
+**Verifying in JavaScript (WebCrypto)** — Cloudflare Workers, Deno, Node 18+ (a server-side
+runtime: the key must not reach a browser):
+
+```js
+// edgeKeys: the JSON handed over above, parsed: { "<kid>": "<64 hex>", ... }. Returns the claims or null.
+const b64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes)))
+  .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const unb64url = (s) => Uint8Array.from(
+  atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - s.length % 4) % 4)), (c) => c.charCodeAt(0));
+const hexToBytes = (hex) => {                       // a bad configured key throws: never a token's fault
+  if (typeof hex !== 'string' || !/^[0-9a-f]{64}$/.test(hex)) throw new Error('a token key is 64 lowercase hex characters');
+  return Uint8Array.from(hex.match(/../g), (pair) => parseInt(pair, 16));
+};
+
+async function verifyToken(token, edgeKeys, now = Math.floor(Date.now() / 1000), leeway = 0) {
+  if (typeof token !== 'string' || token.length > 4096) return null;
+  const m = /^v1\.([0-9a-f]{16})\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]{43})$/.exec(token);
+  if (!m || !Object.hasOwn(edgeKeys, m[1])) return null;
+  const key = await crypto.subtle.importKey('raw', hexToBytes(edgeKeys[m[1]]), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const expected = b64url(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(`v1.${m[1]}.${m[2]}`)));
+  let diff = 0;                                     // constant-time comparison of the signature text
+  for (let i = 0; i < 43; i++) diff |= expected.charCodeAt(i) ^ m[3].charCodeAt(i);
+  if (diff !== 0) return null;
+  let claims;                                       // only now is the payload decoded
+  try { claims = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(unb64url(m[2]))); } catch { return null; }
+  if (claims === null || typeof claims !== 'object' || Array.isArray(claims)) return null;
+  if (!Number.isSafeInteger(claims.iat) || !Number.isSafeInteger(claims.exp)) return null;
+  if (claims.iat > now + leeway || now >= claims.exp + leeway) return null;
+  return claims;
+}
+```
+
+When `node` (18+) is installed, the suite reads both code blocks above out of this file and runs
+them exactly as written: the PHP block makes the map, and the JavaScript block verifies tokens made
+by PHP with it.
+
+**Test vector** (asserted in `tests/SecuritySignedTokenTest.php`):
+
+| | |
+|---|---|
+| master key | 32 bytes, each ASCII `k` (0x6b) |
+| kid (`keyId`) | `0735d1be7e009715` |
+| purpose | `session` → HKDF info `signed-token\|session`, empty salt, 32 bytes |
+| token key (hex) | `56069a7daee9a47c242b9353851227bfe2a191278f8bf61ee38c414bf985afec` |
+| handed-over map | `{"0735d1be7e009715":"56069a7daee9a47c242b9353851227bfe2a191278f8bf61ee38c414bf985afec"}` |
+| claims, now, TTL | `{"sub":"user-42","role":"editor"}`, `1700000000`, `3600` |
+| payload JSON | `{"exp":1700003600,"iat":1700000000,"role":"editor","sub":"user-42"}` |
+| token | `v1.0735d1be7e009715.eyJleHAiOjE3MDAwMDM2MDAsImlhdCI6MTcwMDAwMDAwMCwicm9sZSI6ImVkaXRvciIsInN1YiI6InVzZXItNDIifQ.TzrN8SImVDbAwRKKsEKbUVv5uQ92I2Ae7AEFl6TkO6g` |
+| valid for | `1700000000 <= now < 1700003600` |
+
+### CSRF tokens — `generateCsrfToken` / `verifyCsrfToken`
+
+OWASP's **signed double-submit** pattern: a token bound to the user's session, put in the page (a
+hidden field, a `<meta>` for `fetch()`), and checked on every state-changing request.
+
+- It is a signed token of the format above whose claims are `iat`, `exp` (`iat` + one week) and a
+  random nonce `n` (16 bytes), signed with `HKDF-SHA256(master key, salt "", info "csrf-token|" .
+  hex(SHA-256(session id)), 32)` — an internal key: never handed out, and no `deriveSubkey` purpose
+  reproduces it. The session id is only an input of the key derivation: **the token does not
+  reveal it** (it ends up in HTML), and **another session id is another key**, so the token fails
+  for any other session. The nonce makes every token different, which also defeats BREACH-style
+  compression attacks on pages that reflect input.
+- `verifyCsrfToken($token, $sessionId, $keys, $maxAgeSeconds = 43200)` accepts a token at most
+  `$maxAgeSeconds` old (1 to 604800, inclusive; the one-week `exp` in the token is exclusive), never
+  from the future, under any key of the keyring; FALSE for anything a client sends.
+- **Versus form tokens**: anyone can load a page and obtain a valid `generateFormToken` token, so it
+  only proves "through the page, not too fast, not too old". A CSRF token proves the request comes
+  from a page rendered for **this session**, which a foreign site cannot obtain.
+- Regenerating the session id (as you should at login) invalidates the tokens issued before it:
+  render fresh ones. An empty session id (no session started) throws.
+
+### Opaque tokens — `generateToken` / `isWellFormedToken`
+
+API keys, personal access tokens, reset and confirmation links: `{prefix}{random}{checksum}`, in the
+style of GitHub's token format.
+
+- `random` = `$bytes` CSPRNG bytes (16 to 64, default 32) as a base62 number (`0-9A-Za-z`, in that
+  order), left-padded with `0` to a fixed length per size: 22 characters for 16 bytes, 43 for 32, 86
+  for 64. `prefix`: 0 to 32 characters of `[A-Za-z0-9_]` (e.g. `pat_`).
+- `checksum` = CRC-32 (IEEE, as `crc32()`/zlib) of `"{prefix}{random}"`, as 6 base62 characters.
+  **It is a typo and garbage filter, not a security control**: anyone can compute it. It lets
+  `isWellFormedToken($token, $prefix, $bytes)` refuse a mistyped or random string without touching
+  the database, and lets secret scanners tell a real token from noise.
+- **Store only `generateSearchHash($token, $keys, '<purpose>')`** — an HMAC under a subkey of the
+  master key, one salt per kind of token (`'api-token'`, `'reset-token'`), in a `UNIQUE` column.
+  A leaked database then gives neither the tokens nor a way to brute-force them. During a key
+  rotation, look up with `WHERE token_hash IN (...generateSearchHashes($token, $keys, '<purpose>'))`
+  and re-hash a row found under an old key.
+
+### Short codes — `generateNumericCode` / `generateRecoveryCodes` / `normalizeCode`
+
+- `generateNumericCode($digits = 6)`: uniform over `0 .. 10^digits − 1` (`random_int`), zero-padded;
+  4 to 10 digits.
+- `generateRecoveryCodes($count = 10, $length = 8, $groupSize = 4)`: Crockford base32
+  (`0123456789ABCDEFGHJKMNPQRSTVWXYZ`, no I/L/O/U), `XXXX-XXXX` by default (40 bits), unique within
+  the batch; 1 to 100 codes of 8 to 32 characters.
+- `normalizeCode($input)`: what to apply to user input (and to the generated code) before hashing
+  and comparing — removes whitespace and hyphens (Unicode dashes and the no-break space included),
+  uppercases, maps O→0 and I/L→1. `"123 456"` → `"123456"`, `" 7kq2-mz9f"` → `"7KQ2MZ9F"`.
+  **Garbage gives `""`**: a non-string, anything over 256 bytes, and anything left with a character
+  other than `0-9` and `A-Z` after those steps (punctuation, markup, a NUL byte, non-ASCII, invalid
+  UTF-8). Refuse `""` before the lookup; it never throws.
+- **Low-entropy codes MUST be stored keyed**:
+  `generateSearchHash(normalizeCode($code), $keys, 'email-code')`. A plain SHA-256 of a 6-digit code
+  is reversed from a leaked database in milliseconds — there are only a million to try. Give codes a
+  short expiry and few attempts (`RateLimiter`), use each once, and delete a recovery code once
+  used.
+
+### TOTP — `generateTotpSecret` / `totpUri` / `totpCode` / `verifyTotp`
+
+RFC 6238 (HOTP of RFC 4226 over `floor(now / period)`, T0 = 0), tested against the RFC 6238
+Appendix B vectors for SHA-1, SHA-256 and SHA-512 and the RFC 4226 Appendix D vectors.
+
+- Secrets: RFC 4648 base32 without padding, 16 to 64 bytes (RFC 4226 requires at least 128 bits;
+  default 20). Legacy 80-bit (16-character) secrets are refused. **Store the secret encrypted**
+  (`encryptDataDB` with its own `dbContext`): whoever reads it can make every future code. A secret
+  someone set to NULL reads as "2FA not set up" — see *Replay*.
+- Options: `algorithm` sha1 (default) / sha256 / sha512, `digits` 6 (default) to 8, `period` in
+  seconds, 30 (default), 1 to 3600. `totpUri` writes the `otpauth://totp/{issuer}:{account}?secret=…&issuer=…`
+  Key URI (RFC 3986 percent-encoding) and names algorithm/digits/period only when not the defaults;
+  many authenticator apps ignore them, so keep the defaults for codes people type.
+- `verifyTotp($code, $secret, $window = 1, $lastUsedStep = null)` compares every candidate of the
+  window in constant time and returns **the time step that matched**, or FALSE. **Store that step
+  and pass it back**: any step `<= $lastUsedStep` is refused, so each code works once (write it with
+  `... WHERE totp_last_step IS NULL OR totp_last_step < ?` so two concurrent requests cannot both
+  use it). Spaces are tolerated; any other malformed code is FALSE; only the caller's mistakes
+  (secret, options, window 0..10, `$now` outside 0..999999999999 — the year 33658) throw.
+  Rate-limit attempts.
+
+### Webhook signatures — `generateWebhookSecret` / `signWebhook` / `verifyWebhook`
+
+The [Standard Webhooks](https://www.standardwebhooks.com) scheme, interoperable with its libraries
+(the Svix test vector is in the suite):
+
+- Secret `whsec_` + base64 of a 24- to 64-byte key; the HMAC key is the **decoded** bytes.
+- `webhook-signature: v1,{base64 HMAC-SHA256("{msg_id}.{timestamp}.{body}")}`; several
+  space-separated signatures may be present (a rotation): `verifyWebhook` accepts when any `v1`
+  signature matches any of the configured secrets, and skips other versions (`v1a`).
+- The timestamp must be within `$toleranceSeconds` (default 300) of now; this stops the replay of
+  an old message only — within the window, process each `webhook-id` once.
+- The msg id is 1 to 256 printable ASCII characters **without `.`**, as the spec requires (the
+  signed content is dot-separated). The timestamp is decimal digits without leading zeros.
+- FALSE for anything the sender controls; only a bad configured secret (missing prefix, invalid or
+  non-canonical base64, wrong key size) or a negative tolerance throws. Verify the **raw** body
+  (`file_get_contents('php://input')`), never a re-encoded JSON.
+
+### PKCE — `generatePkceVerifier` / `pkceChallenge` / `verifyPkce`
+
+RFC 7636 with the `S256` method only (tested with the Appendix B vector): the verifier is base64url
+of 32 to 96 random bytes (43 to 128 characters), the challenge `BASE64URL(SHA256(verifier))`.
+`verifyPkce` checks the verifier's charset (`[A-Za-z0-9-._~]`) and length, and compares in constant
+time; a malformed verifier or stored challenge is FALSE, never an exception — including a stored
+challenge that is `null` (the client sent none) or not a string at all.
 
 ### Authenticated files — `encryptFile` / `decryptFile`
 
@@ -326,9 +574,26 @@ aes-bridge GCM format. The passphrase handed to aes-bridge is **not** the master
 See the method docblock for the exact recipe. The format carries no key id: with a `Keyring`,
 `decryptCrossPlatform` tries each key (one PBKDF2 run per key tried).
 
-### Passwords — `encryptPassword` / `verifyPassword`
+### Passwords — `encryptPassword` / `verifyPassword` / `passwordNeedsRehash`
 
 Argon2id via `password_hash`/`password_verify`. Never use the encryption helpers for passwords.
+
+- `encryptPassword($password, $options = [])` takes the Argon2id costs `memory_cost` (KiB, at least
+  8 x threads), `time_cost` and `threads`. `[]` keeps PHP's defaults, exactly as before. An unknown
+  key (a typo PHP would silently ignore), a non-int value or a value out of range throws
+  `InvalidArgumentException` — PHP's own `\ValueError` never leaks. `memory_cost` is in **KiB**:
+  `65536` is 64 MiB, `64` would be 64 KiB.
+- **Floor: `memory_cost` >= 7168 KiB.** OWASP's Password Storage Cheat Sheet gives five Argon2id
+  profiles of equal strength (threads 1): 47104 KiB (46 MiB) with `time_cost` 1, 19456 (19 MiB)
+  with 2, 12288 (12 MiB) with 3, 9216 (9 MiB) with 4, 7168 (7 MiB) with 5. Less memory than the
+  lowest of them is refused on both methods — it is almost always MiB written for KiB. Above the
+  floor, pair less memory with more passes as the profiles do.
+- **Behavior change**: a second argument to `encryptPassword` used to be silently ignored, so a
+  `password_hash()`-style `encryptPassword($pw, PASSWORD_DEFAULT)` hashed with PHP's defaults. It
+  must now be an options array; anything else is a `TypeError`.
+- `passwordNeedsRehash($hash, $options = [])` is TRUE for a hash that is not Argon2id (a legacy
+  bcrypt) or whose costs differ from `$options` (PHP's defaults for `[]`). Call it after a
+  successful `verifyPassword` and store `encryptPassword($password, $options)` when it says so.
 
 ## Security-relevant behavior of the other helpers
 
@@ -363,11 +628,33 @@ Argon2id via `password_hash`/`password_verify`. Never use the encryption helpers
   `HTTP::isSameSiteRequest` refuses `Sec-Fetch-Site: cross-site`, the opaque `Origin: null` and an
   Origin of another host; a request with neither header passes (it guards against foreign pages,
   not scripts).
+- **SSRF guard** — `HTTP::resolvePublicUrl` vets a URL that came from outside: https only (http by
+  option), no userinfo, no whitespace/control characters/backslashes, `localhost` names and the
+  numeric host forms other parsers read as addresses (`2130706433`, `0x7f.1`, `127.1`) refused; the
+  host is resolved (A and AAAA, resolver injectable) and **every** address must be public
+  (`HTTP::isPublicIp`, from the IANA special-purpose registries: loopback, private, CGNAT,
+  link-local — the cloud metadata service —, unique-local `fc00::/7` — the AWS IPv6 metadata
+  address —, multicast, reserved, documentation and benchmarking blocks; an IPv6 address carrying
+  an IPv4 one — mapped, NAT64, 6to4 — is judged by it). It checks the resolved addresses, never the
+  spelling of the host, and its messages do not name the refused address. `callWebService(...,
+  ssrfGuard: [])` applies it and then pins the connection to the vetted addresses with
+  `CURLOPT_RESOLVE` (no second DNS answer, so no DNS rebinding), uses no proxy (not even one from the
+  environment), follows no redirect, restricts the protocols to the allowed schemes and keeps TLS
+  verification on; a refused URL comes back as the error envelope (code 0), never as an exception.
+  That is about what the guard refuses: `callWebService`'s `$url` is a `string` parameter, so a
+  non-string from the client (`url[]=`, a missing field) is PHP's `TypeError` there. Check
+  `is_string()` first, or vet raw input with `resolvePublicUrl`, which takes anything and refuses a
+  non-string as `REASON_SYNTAX`. The guard covers the connection only: what the target answers is
+  still untrusted data.
 - **Rate limits** — `RateLimiter` names its counter files with an HMAC of the bucket under a
   subkey of your secret, so the directory is not a list of addresses (a plain hash of an IPv4
   address is reversed in minutes). It fails open (a counter it cannot write allows the hit) and
   sweeps only its own files. Count IPv6 by its /64 (`RateLimiter::ipBucket`): one subscriber holds
-  2^64 addresses.
+  2^64 addresses. `RateLimiter::withStore(RedisRateLimitStore::...)` keeps the same windows and the
+  same keyed names in Redis (the key is a prefix and the HMAC: no address or e-mail reaches Redis);
+  each hit is one Lua script that reads, increments and sets the TTL atomically, so a crash never
+  leaves a counter without expiry. It fails open as well when Redis is unreachable — pass
+  `$onError` and log it — and the windows follow the PHP servers' clocks (keep them on NTP).
 - **URLs** — `URL::getFormattedUrl` rejects every scheme but `http`/`https`, including the
   `javascript:1/alert(1)` shape that `parse_url()` reads as a host and a port. It is a formatter,
   not an HTML sanitizer: escape the result for the context it goes into, and pass `$protocol` for an
@@ -386,10 +673,38 @@ Argon2id via `password_hash`/`password_verify`. Never use the encryption helpers
   mail (MX, or an address when there is no MX; the null MX of RFC 7505 is a no). It fails OPEN when
   the server's own resolver does not answer (the root is asked before saying no), so a DNS outage
   on your side never turns visitors away; it says nothing about whether the mailbox exists.
+- **Breached passwords** — `Validator::isPasswordPwned` uses the Pwned Passwords range API with
+  k-anonymity: only the first 5 hex characters of the password's SHA-1 leave the server, with
+  `Add-Padding: true` (the padding entries, count 0, are ignored), TLS verified, no redirect, 3/5 s
+  timeouts and the generic User-Agent `PHPHelper`. A failed lookup — unreachable, a non-200 status,
+  a body that is not a range response — **throws** `PwnedPasswordLookupException`, never reads as
+  "not pwned"; failing open or closed is the caller's choice (see the docblock). That exception
+  never carries the hash: the password, the 35-character hash suffix (unsalted, enough to test
+  guesses offline) and the response body are `#[\SensitiveParameter]` in every frame, private
+  helpers included, and no message quotes them. The
+  `validatePassword` rule `notEqualTo` refuses a password equal to a context value (e-mail,
+  username, company) under Unicode case folding, and NFKC with `ext-intl`.
+- **S3 presigned URLs, multipart, metadata** — presigned URLs are signed locally (SigV4, 1 s to
+  7 days); an empty key is refused (it would presign the bucket listing). A presigned PUT binds its
+  Content-Type into the signature when one is given (recent AWS SDKs no longer do this by default;
+  without it the client chooses the type S3 stores) and its metadata always; it cannot bind the
+  size. `completeMultipartUpload` validates the client's part list (numbers, ETags, duplicates)
+  before sending anything. `setMetadata` is a copy-to-self conditional on the ETag it read, carrying
+  over the system headers that `MetadataDirective=REPLACE` would otherwise reset; metadata values
+  must be printable ASCII, keys header tokens, 2 KB in all.
 - **XML** — `Parser::xmlToArray` parses **content only** (files go through `xmlFileToArray`),
   blocks external entities with `LIBXML_NONET`, and restores the previous entity loader afterwards.
   `Parser::arrayToXml` serializes only public object state, validates the root name, and writes a
   key that is not a valid element name as `<item key="…">` instead of pasting it into markup.
+- **Canonical JSON and base32** — `Parser::canonicalJson` is RFC 8785 (JCS): keys sorted by UTF-16
+  code units, strings as ECMAScript `JSON.stringify` writes them, no whitespace, integers within
+  ±(2^53 − 1). **Deviation: floats are refused** (their canonical form needs ECMAScript number
+  formatting, and a float serialized differently from JavaScript would silently break every hash
+  or signature over it); so are invalid UTF-8, every object but `stdClass`, resources, and nesting
+  past 512 levels. Use it for request hashes (idempotency keys), hash chains and signatures over
+  JSON. `Parser::base32Decode` (RFC 4648) accepts one spelling per byte string, letter case and
+  optional padding aside: a bad character, length or padding, or non-zero trailing bits throw, and
+  the message never repeats the input.
 - **Spreadsheets** — CSV/HTML cells are returned verbatim; formulas in them are never evaluated.
 - **Randomness** — `Str::generateGuid` and `Str::generateUniqueKey` use `random_bytes()`;
   `File::renameUploadFile` uses `random_int()`.
@@ -401,6 +716,11 @@ Argon2id via `password_hash`/`password_verify`. Never use the encryption helpers
   are design decisions. See *Replay*.
 - **Blind-index lookups** — verify the decrypted value after a lookup, and make unique hashes
   `UNIQUE`. See *Blind index*.
+- **One-time use and attempts** — the library verifies tokens and codes statelessly; the
+  application stores what makes them single-use and bounded: the last TOTP step per user, a used
+  flag (or deletion) for reset tokens and recovery codes, the processed `webhook-id`s within the
+  tolerance window, and an attempt limit (`RateLimiter`) on every code check. Signed tokens cannot
+  be revoked before `exp`.
 - **Directories other users can write to.** Every link check in `File` (and in `decryptFile`'s
   append mode) describes the tree as it is when each entry is examined; PHP cannot open a path
   relative to a directory handle (`openat`), so another user who can write to the same tree while
@@ -409,13 +729,24 @@ Argon2id via `password_hash`/`password_verify`. Never use the encryption helpers
   that window; they cannot close it. Delete, zip, extract and decrypt in directories that only
   your process writes to, never with privileges over a shared `/tmp` or another account's upload
   folder.
-- **SSRF** — `HTTP::callWebService` has no private-IP/allowlist guard. Do not pass user-controlled
-  URLs without an egress allowlist; never disable peer verification in production.
+- **SSRF** — the guard is opt-in: `HTTP::callWebService` without `$ssrfGuard` (the default) still
+  has no private-IP check, so pass `ssrfGuard: []` (or vet with `HTTP::resolvePublicUrl` and pin
+  `curlResolve` in your own client) for every URL that comes from outside, and follow a redirect
+  only by vetting its Location as a new URL. `allowedRanges` is for your own internal services,
+  never filled from user input. What the guard cannot do: stop a public target from being slow or
+  huge (keep `$timeout`; it does not cap the response size), or replace an egress firewall that
+  blocks the internal networks for the whole server. Never disable peer verification in
+  production.
 - **Forwarded client IPs** — only `REMOTE_ADDR` is trustworthy; trust `X-Forwarded-For` only behind
   a known proxy, and name the proxies to `HTTP::getClientIp` (not whole networks that also hold
   clients).
 - **`filterValue(addSlashes: true)`** is not SQL escaping. `filterValue(escapeDB: true)` delegates to
   `SQL::escapeString` and has the same limits. Use prepared statements.
 - **S3 uploads** — `S3Storage::upload` detects the content type from the file's bytes; pass an
-  explicit `ContentType` for user uploads if the bucket is served from a trusted domain.
+  explicit `ContentType` for user uploads if the bucket is served from a trusted domain. For a
+  presigned PUT pass `$contentType` (from your own allowlist, not from the client's word), keep the
+  expiry short, and check the object afterwards (`find()`): the size cannot be bound into the URL.
+  For multipart uploads, fix the Content-Type at `createMultipartUpload` and give the bucket a
+  lifecycle rule that aborts incomplete uploads. Bucket CORS must allow the PUT and the returned
+  headers, and expose `ETag` for multipart parts.
 - **Seeds** — `System::makeSeed` produces a seed for `mt_rand`-style generators, not a secret.
