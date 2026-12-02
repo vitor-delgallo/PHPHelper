@@ -30,6 +30,12 @@ use Aws\Exception\AwsException;
  * - Presigned GET and PUT URLs (the PUT can bind its Content-Type and metadata), built locally.
  * - Multipart uploads whose parts the client uploads through presigned URLs: create, presign a
  *   part, list the parts uploaded so far, complete, abort.
+ * - upload() of a local file larger than one PutObject allows (5 GiB): streamed as a multipart
+ *   upload (see setMultipartThreshold()).
+ * - Removal of every version of one key on a versioned bucket (deleteAllVersions()).
+ * - Downloads bounded by a byte limit (download()'s $maxBytes).
+ * - A hardened connection: no HTTP redirect followed (setFollowRedirects()), and the connection
+ *   pinned to addresses the caller vetted (setPinnedAddresses()).
  * - Read and replace an object's user metadata.
  * - Register and query the last error message.
  *
@@ -137,6 +143,19 @@ class S3Storage
     /** S3's highest part number, and the most parts one multipart upload may have. */
     private const MAX_PART_NUMBER = 10000;
 
+    /** The largest object one PutObject may store (5 GiB): upload()'s default multipart threshold. */
+    private const PUT_OBJECT_MAX_BYTES = 5368709120;
+
+    /** S3's smallest part (5 MiB, the last part excepted): the lowest setMultipartThreshold() accepts. */
+    private const MULTIPART_MIN_PART_BYTES = 5242880;
+
+    /**
+     * Part size of upload()'s multipart uploads: 8 MiB, the AWS CLI's. The SDK raises it to
+     * ceil(size / 10000) for a file that would otherwise need more than 10,000 parts. Every part
+     * but the last has this same size, which Cloudflare R2 requires.
+     */
+    private const MULTIPART_PART_BYTES = 8388608;
+
     /** S3's limit on user metadata: the bytes of every key and value together. */
     private const USER_METADATA_MAX_BYTES = 2048;
 
@@ -175,6 +194,9 @@ class S3Storage
 
     /** Name of the per-command middleware that adds R2_COPY_DESTINATION_IF_NONE_MATCH. */
     private const R2_COPY_DESTINATION_MIDDLEWARE = 'vdphphelper.r2_copy_destination_if_none_match';
+
+    /** Name of the per-command middleware of a download() bounded by $maxBytes (see getObjectLimited()). */
+    private const DOWNLOAD_LIMIT_MIDDLEWARE = 'vdphphelper.download_limit';
 
     /**
      * Host suffix of Cloudflare R2's S3 API: <account>.r2.cloudflarestorage.com, and the
@@ -252,6 +274,30 @@ class S3Storage
     private static ?string $copyChecksumAlgorithm = self::COPY_CHECKSUM_AUTO;
 
     /**
+     * Whether the SDK client follows HTTP redirects (see setFollowRedirects()). True is the SDK's
+     * own default (Guzzle follows up to 5 redirects).
+     *
+     * @var bool
+     */
+    private static bool $followRedirects = true;
+
+    /**
+     * The CURLOPT_RESOLVE entries the connection is pinned to (see setPinnedAddresses()), or null
+     * when the connection is not pinned.
+     *
+     * @var list<string>|null
+     */
+    private static ?array $pinnedAddresses = null;
+
+    /**
+     * Size above which upload() switches to a multipart upload (see setMultipartThreshold()), or
+     * null for the default, PUT_OBJECT_MAX_BYTES.
+     *
+     * @var int|null
+     */
+    private static ?int $multipartThreshold = null;
+
+    /**
      * AWS access key used to authenticate requests to S3.
      *
      * - Can be manually defined through setKey().
@@ -327,6 +373,9 @@ class S3Storage
         self::$endpoint = null;
         self::$usePathStyleEndpoint = null;
         self::$copyChecksumAlgorithm = self::COPY_CHECKSUM_AUTO;
+        self::$followRedirects = true;
+        self::$pinnedAddresses = null;
+        self::$multipartThreshold = null;
         self::$key = null;
         self::$secret = null;
         self::$noOperation = false;
@@ -545,6 +594,309 @@ class S3Storage
     public static function getUsePathStyleEndpoint(): bool
     {
         return self::$usePathStyleEndpoint ?? (self::$endpoint !== null);
+    }
+
+    /**
+     * Turns HTTP redirects on or off for every request the S3 client sends.
+     *
+     * - true (the default, and the state after reset()): the AWS SDK's own behaviour, which is
+     *   Guzzle's: up to 5 redirects followed, to http and https.
+     * - false: no redirect is followed, and an answer in the 3xx range (304 Not Modified aside)
+     *   is an ERROR: the method returns false and getLastError() names the status and the
+     *   Location. Without that, the SDK would read an unfollowed redirect as an empty success —
+     *   an upload() answered with a 307 would report the object stored. Use it for an endpoint
+     *   you vetted: a Location header is a new URL, to be vetted again (see
+     *   HTTP::resolvePublicUrl()), never followed blindly. S3 itself does not redirect a
+     *   correctly addressed request (a wrong region is answered with 301 PermanentRedirect, an
+     *   error either way).
+     *
+     * setPinnedAddresses() turns redirects off by itself, whatever this says. Discards any cached
+     * S3 client: the HTTP handler is baked in at construction.
+     *
+     * @param bool $follow False to never follow a redirect; true for the SDK's default.
+     *
+     * @return void
+     */
+    public static function setFollowRedirects(bool $follow): void
+    {
+        self::$followRedirects = $follow;
+        self::$client = null;
+    }
+
+    /**
+     * Whether the S3 client follows HTTP redirects: false after setFollowRedirects(false), and
+     * while setPinnedAddresses() pins the connection.
+     *
+     * @return bool True when redirects are followed (the SDK's default); false otherwise.
+     */
+    public static function getFollowRedirects(): bool
+    {
+        return self::$followRedirects && self::$pinnedAddresses === null;
+    }
+
+    /**
+     * Pins the connection to addresses the caller already vetted: every request goes to one of
+     * them, and DNS is never asked for the host again (no DNS rebinding between the check and the
+     * connection). The entries are CURLOPT_RESOLVE entries, exactly what HTTP::resolvePublicUrl()
+     * returns in 'curlResolve':
+     *
+     *     $target = HTTP::resolvePublicUrl($endpoint, ['ports' => [443]]);   // throws UnsafeUrlException
+     *     S3Storage::setEndpoint($target['url']);
+     *     S3Storage::setPinnedAddresses($target['curlResolve']);
+     *
+     * Each entry is "host:port:address[,address…]": a host name (as setEndpoint() accepts one, not
+     * an IP address), a port from 1 to 65535 and one or more IPv4 addresses or bracketed IPv6
+     * addresses ("s3.example.com:443:203.0.113.9,[2001:db8::9]"). The host is stored lowercase.
+     * Anything else is refused — curl's "+host" and "-host" forms, "*" as host, a host:port given
+     * twice — and so is a non-array value. A refused call returns false and keeps the previous pins.
+     *
+     * While pinned, for every request:
+     * - its host:port must be one of the pinned entries, or the request is REFUSED before any
+     *   connection (false, with getLastError() naming the host:port). A host that is a literal IP
+     *   address needs no entry: no DNS is involved (resolvePublicUrl() returns no entry for one).
+     *   Mind the addressing style: virtual-host style sends to "<bucket>.<host>", which needs its
+     *   own entry; path-style (the default with setEndpoint()) sends to the endpoint's host.
+     * - the connection is made by cURL with CURLOPT_RESOLVE, and only by cURL: Guzzle's PHP-stream
+     *   handler (which it picks for streamed responses, and when ext-curl is missing) cannot pin
+     *   and is never used. Without ext-curl, every method returns false. download()'s
+     *   "DOWNLOAD_STREAM" mode therefore receives the whole object before relaying it (into
+     *   php://temp, which spills to disk; bound it with $maxBytes).
+     * - no proxy is used, not even one named by the environment (http_proxy, https_proxy …): a
+     *   proxy would resolve the host itself.
+     * - no redirect is followed and a 3xx answer is an error, as with setFollowRedirects(false).
+     * TLS verification stays as the SDK sets it (on): the certificate is checked against the HOST
+     * NAME, so a pinned https connection still proves it reached that host.
+     *
+     * Pass null to unpin (the state after reset()). An EMPTY array is not "unpinned": it pins
+     * nothing, so only literal-address hosts are reached — which is what resolvePublicUrl()'s
+     * [] for a literal-address URL means. Discards any cached S3 client.
+     *
+     * @param array|null $resolve CURLOPT_RESOLVE entries (list of strings), or null to unpin.
+     *
+     * @return bool True when set (or cleared); false on an invalid entry (getLastError()).
+     */
+    public static function setPinnedAddresses(?array $resolve): bool
+    {
+        if ($resolve === null) {
+            self::$pinnedAddresses = null;
+            self::$client = null;
+            return true;
+        }
+
+        $entries = [];
+        $hostPorts = [];
+        foreach ($resolve as $index => $entry) {
+            $at = 'Entry ' . var_export($index, true);
+            if (!is_string($entry)) {
+                self::$lastError = "[AWS S3] setPinnedAddresses(): {$at} must be a string 'host:port:address[,address…]', got " . get_debug_type($entry) . '. Nothing was changed.';
+                return false;
+            }
+
+            $error = null;
+            $parsed = self::parsePinnedAddress($entry, $error);
+            if ($parsed === null) {
+                $shown = addcslashes($entry, "\0..\37\177");
+                self::$lastError = "[AWS S3] setPinnedAddresses(): {$at} ('{$shown}') is not a CURLOPT_RESOLVE entry 'host:port:address[,address…]' (IPv6 addresses in brackets), as HTTP::resolvePublicUrl() returns in 'curlResolve': {$error} Nothing was changed.";
+                return false;
+            }
+
+            [$hostPort, $normalised] = $parsed;
+            if (isset($hostPorts[$hostPort])) {
+                self::$lastError = "[AWS S3] setPinnedAddresses(): {$at} pins '{$hostPort}' a second time; give every address of a host:port in ONE entry. Nothing was changed.";
+                return false;
+            }
+            $hostPorts[$hostPort] = true;
+            $entries[] = $normalised;
+        }
+
+        self::$pinnedAddresses = $entries;
+        self::$client = null;
+        return true;
+    }
+
+    /**
+     * The CURLOPT_RESOLVE entries the connection is pinned to (hosts lowercase).
+     *
+     * @return list<string>|null The entries ([] pins nothing: only literal-address hosts are
+     *                           reached); null when the connection is not pinned.
+     */
+    public static function getPinnedAddresses(): ?array
+    {
+        return self::$pinnedAddresses;
+    }
+
+    /**
+     * Parses one setPinnedAddresses() entry.
+     *
+     * @param string      $entry The entry, "host:port:address[,address…]".
+     * @param string|null $error Set to what is wrong when the entry is refused.
+     *
+     * @return array{0: string, 1: string}|null ["host:port", the entry with its host lowercased];
+     *                                          null when refused.
+     */
+    private static function parsePinnedAddress(string $entry, ?string &$error): ?array
+    {
+        // First: validateEndpointHost()'s message quotes the host as is, and getLastError() is
+        // written to logs (setEndpoint() runs the same check before it, for the same reason).
+        if (preg_match('/[\x00-\x20\x7F]/', $entry) === 1) {
+            $error = 'it contains spaces or control characters.';
+            return null;
+        }
+        if (preg_match('/^([^:\[\]]+):([0-9]{1,5}):([^:].*)$/sD', $entry, $m) !== 1) {
+            $error = 'it does not have the shape host:port:addresses.';
+            return null;
+        }
+        [, $host, $port, $addresses] = $m;
+
+        $hostError = self::validateEndpointHost($host);
+        if ($hostError !== null) {
+            $error = $hostError;
+            return null;
+        }
+        if (filter_var($host, FILTER_VALIDATE_IP) !== false) {
+            $error = 'the host is an IP address, which involves no DNS and needs no pin.';
+            return null;
+        }
+
+        if ($port[0] === '0' || (int) $port > 65535) {
+            $error = 'the port must be from 1 to 65535, without leading zeros.';
+            return null;
+        }
+
+        foreach (explode(',', $addresses) as $address) {
+            $valid = strlen($address) > 2 && $address[0] === '[' && $address[strlen($address) - 1] === ']'
+                ? filter_var(substr($address, 1, -1), FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false
+                : filter_var($address, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false;
+            if (!$valid) {
+                $error = 'every address must be an IPv4 address or a bracketed IPv6 address ([2001:db8::1]).';
+                return null;
+            }
+        }
+
+        $host = strtolower($host);
+
+        return [$host . ':' . $port, $host . ':' . $port . ':' . $addresses];
+    }
+
+    /**
+     * The HTTP handler the S3 client is built with when the connection is hardened (see
+     * setFollowRedirects() and setPinnedAddresses()), or null to keep the SDK's default.
+     *
+     * Every request goes through it, whatever its per-command '@http' options say:
+     * - 'allow_redirects' is forced to false, and a 3xx response other than 304 is turned into a
+     *   rejection (the SDK would otherwise read it as an empty, successful Result);
+     * - when pinned: a request whose host:port is not pinned (and is not a literal address) is
+     *   rejected before connecting, the pinned entries are set as CURLOPT_RESOLVE (over any the
+     *   request carried), the proxy is disabled ('' also overrides the environment's), and the
+     *   transport is cURL only (the multi handler, with the single-request handler for
+     *   synchronous calls): no PHP-stream handler, which would resolve the host through DNS.
+     *
+     * A rejection is the array the SDK expects from an HTTP handler, with no response, so the SDK
+     * raises an AwsException that the calling method reports in getLastError().
+     *
+     * @return callable|null The handler, or null when neither redirects are off nor the connection pinned.
+     */
+    private static function connectionHandler(): ?callable
+    {
+        $pins = self::$pinnedAddresses;
+        if ($pins === null && self::$followRedirects) {
+            return null;
+        }
+
+        if ($pins === null) {
+            $inner = \Aws\default_http_handler();
+        } else {
+            $guzzle = new \GuzzleHttp\Client([
+                'handler' => \GuzzleHttp\HandlerStack::create(\GuzzleHttp\Handler\Proxy::wrapSync(
+                    new \GuzzleHttp\Handler\CurlMultiHandler(),
+                    new \GuzzleHttp\Handler\CurlHandler()
+                )),
+            ]);
+            // The Guzzle 7 handler; older SDKs have only the GuzzleV6 one (deprecated in newer ones).
+            $inner = class_exists(\Aws\Handler\Guzzle\GuzzleHandler::class)
+                ? new \Aws\Handler\Guzzle\GuzzleHandler($guzzle)
+                : new \Aws\Handler\GuzzleV6\GuzzleHandler($guzzle);
+        }
+
+        $pinned = [];
+        foreach ($pins ?? [] as $entry) {
+            [$host, $port] = explode(':', $entry, 3);
+            $pinned[$host . ':' . $port] = true;
+        }
+
+        $reject = static fn (string $message): \GuzzleHttp\Promise\PromiseInterface => \GuzzleHttp\Promise\Create::rejectionFor([
+            'exception'        => new \RuntimeException($message),
+            'connection_error' => false,
+            'response'         => null,
+        ]);
+
+        return static function (\Psr\Http\Message\RequestInterface $request, array $options = []) use ($inner, $pins, $pinned, $reject): \GuzzleHttp\Promise\PromiseInterface {
+            $options['allow_redirects'] = false;
+
+            if ($pins !== null) {
+                $uri = $request->getUri();
+                $host = strtolower($uri->getHost());
+                $port = $uri->getPort() ?? (strtolower($uri->getScheme()) === 'https' ? 443 : 80);
+                $literal = filter_var(trim($host, '[]'), FILTER_VALIDATE_IP) !== false;
+                if (!$literal && !isset($pinned[$host . ':' . $port])) {
+                    return $reject("Refused: the connection is pinned (setPinnedAddresses()) and '{$host}:{$port}' has no pinned address; nothing was sent.");
+                }
+
+                $options['curl'] = [CURLOPT_RESOLVE => $pins] + ($options['curl'] ?? []);
+                $options['proxy'] = '';
+            }
+
+            return $inner($request, $options)->then(
+                static function (\Psr\Http\Message\ResponseInterface $response) use ($reject) {
+                    $status = $response->getStatusCode();
+                    if ($status < 300 || $status >= 400 || $status === 304) {
+                        return $response;
+                    }
+
+                    $location = addcslashes(substr($response->getHeaderLine('Location'), 0, 512), "\0..\37\177");
+                    return $reject("The endpoint answered HTTP {$status}" . ($location !== '' ? " with a redirect to '{$location}'" : '') . ', which is not followed (setFollowRedirects(false) or setPinnedAddresses()).');
+                }
+            );
+        };
+    }
+
+    /**
+     * Sets the size above which upload() sends a local file as a multipart upload instead of one
+     * PutObject.
+     *
+     * - null (the default, and the state after reset()): 5 GiB (5,368,709,120 bytes), the largest
+     *   object one PutObject may store — every file PutObject can take is sent as before, and only
+     *   a larger one, which PutObject refuses, goes multipart.
+     * - From 5,242,880 (5 MiB, S3's smallest part) to 5,368,709,120: a file of MORE than this many
+     *   bytes goes multipart. A lower threshold sends large files in 8 MiB parts that are retried
+     *   one by one, at the price of more requests and a composite checksum (see upload()).
+     *
+     * Not baked into the client, so the cached client is kept.
+     *
+     * @param int|null $bytes The threshold in bytes, or null for the default.
+     *
+     * @return bool True when set; false outside the range above (getLastError() set, the previous
+     *              threshold kept).
+     */
+    public static function setMultipartThreshold(?int $bytes): bool
+    {
+        if ($bytes !== null && ($bytes < self::MULTIPART_MIN_PART_BYTES || $bytes > self::PUT_OBJECT_MAX_BYTES)) {
+            self::$lastError = "[AWS S3] setMultipartThreshold(): The threshold must be from " . self::MULTIPART_MIN_PART_BYTES . " (5 MiB) to " . self::PUT_OBJECT_MAX_BYTES . " (5 GiB, the PutObject limit) bytes, or null for the default; got {$bytes}.";
+            return false;
+        }
+
+        self::$multipartThreshold = $bytes;
+        return true;
+    }
+
+    /**
+     * The size above which upload() sends a local file as a multipart upload.
+     *
+     * @return int Bytes: a file larger than this goes multipart (default 5,368,709,120).
+     */
+    public static function getMultipartThreshold(): int
+    {
+        return self::$multipartThreshold ?? self::PUT_OBJECT_MAX_BYTES;
     }
 
     /**
@@ -1077,6 +1429,8 @@ class S3Storage
      * - Addresses the endpoint from setEndpoint() when one is set (otherwise the one the SDK
      *   configures by itself — AWS_ENDPOINT_URL_S3, AWS_ENDPOINT_URL, endpoint_url — or AWS's
      *   region-derived endpoint), with the addressing style resolved by getUsePathStyleEndpoint().
+     * - Sends through connectionHandler() when redirects are off or the connection is pinned
+     *   (setFollowRedirects(), setPinnedAddresses()); pinned without ext-curl, it fails.
      * - On initialisation error, sets lastError and returns null.
      *
      * @return S3Client|null S3 client, or null in no‑op mode / when unconfigured / on error.
@@ -1105,12 +1459,23 @@ class S3Storage
             return null;
         }
 
+        // Fail closed: without cURL there is no CURLOPT_RESOLVE, and the connection would resolve
+        // the host through DNS after all.
+        if (self::$pinnedAddresses !== null && !extension_loaded('curl')) {
+            self::$lastError = '[AWS S3] getClient(): The connection is pinned (setPinnedAddresses()), which needs ext-curl: without it the host would be resolved through DNS. Nothing was sent.';
+            return null;
+        }
+
         try {
             $config = self::clientConfig();
             $config['credentials'] = [
                 'key'    => $key,
                 'secret' => $secret,
             ];
+            $handler = self::connectionHandler();
+            if ($handler !== null) {
+                $config['http_handler'] = $handler;
+            }
 
             self::$client = new S3Client($config);
         } catch (\Throwable $e) {
@@ -1122,7 +1487,8 @@ class S3Storage
     }
 
     /**
-     * The S3Client configuration getClient() builds the client with, credentials aside.
+     * The S3Client configuration getClient() builds the client with, credentials and the
+     * connectionHandler() aside.
      *
      * Also used by isR2Endpoint() to learn, without credentials, which endpoint such a client
      * would get from the SDK.
@@ -1302,7 +1668,7 @@ class S3Storage
             return true;
         } catch (AwsException $e) {
             if ($e->getStatusCode() !== 404) {
-                self::$lastError = "[AWS S3] createBucket(): Error checking bucket '{$bucket}': " . $e->getAwsErrorMessage();
+                self::$lastError = "[AWS S3] createBucket(): Error checking bucket '{$bucket}': " . self::awsErrorMessage($e);
                 return false;
             }
         }
@@ -1328,7 +1694,7 @@ class S3Storage
             if ($e->getAwsErrorCode() === 'BucketAlreadyOwnedByYou') {
                 return true;
             }
-            self::$lastError = "[AWS S3] createBucket(): Error creating bucket '{$bucket}': " . $e->getAwsErrorMessage();
+            self::$lastError = "[AWS S3] createBucket(): Error creating bucket '{$bucket}': " . self::awsErrorMessage($e);
             return false;
         } catch (\Throwable $e) {
             self::$lastError = "[AWS S3] createBucket(): Unexpected error creating bucket '{$bucket}': " . $e->getMessage();
@@ -1352,15 +1718,38 @@ class S3Storage
      *   validated. See requireNoReservedOptions().
      * - The bucket must already exist (see the class doc: nothing is created implicitly).
      * - No ACL is sent unless $options['ACL'] sets one; the object is private by default.
-     * - The file is sent as ONE PutObject request, streamed from disk (not loaded into
-     *   memory). S3 caps a single PutObject at 5 GiB: a larger file fails with EntityTooLarge
-     *   and returns false — this method does not do multipart uploads.
+     * - A file of up to getMultipartThreshold() bytes (default 5 GiB, the PutObject limit) is sent
+     *   as ONE PutObject request, streamed from disk (not loaded into memory), with a SHA-256
+     *   checksum of the whole file (ChecksumAlgorithm SHA256 + ChecksumSHA256) that S3 verifies.
+     * - A LARGER file is streamed as a MULTIPART upload (the SDK's MultipartUploader): 8 MiB
+     *   parts (more when 10,000 parts would not hold the file), read from disk part by part, 5 at
+     *   a time. What holds for it, and how it differs:
+     *   - Same $options: they become the CreateMultipartUpload parameters (ContentType,
+     *     Metadata, ACL, StorageClass, Tagging, ServerSideEncryption/SSEKMSKeyId/BucketKeyEnabled
+     *     …), and the SDK repeats on each part and on the completion the ones S3 needs there
+     *     (SSECustomer* for SSE-C, RequestPayer, ExpectedBucketOwner).
+     *   - Checksum: ChecksumAlgorithm (default SHA256, as above) is set on the upload, every part
+     *     carries the checksum of its own bytes, which S3 verifies, and the completion lists them.
+     *     The stored checksum is then COMPOSITE — the checksum of the part checksums, shown with a
+     *     "-<parts>" suffix (find()'s 'check_sum') — not the SHA-256 of the file. A checksum VALUE
+     *     of the whole file in $options (ChecksumSHA256, ChecksumCRC32 … or ContentMD5) cannot be
+     *     sent this way: such a call is REJECTED (false, nothing uploaded). ChecksumType is passed
+     *     through (FULL_OBJECT with a CRC algorithm is S3's whole-object checksum for multipart).
+     *   - $overwrite = false: the completion carries If-None-Match: * (S3 supports it on
+     *     CompleteMultipartUpload); if the key exists, S3 refuses with 412 and this returns TRUE
+     *     like a single PutObject. Unlike PutObject, the parts are uploaded BEFORE that refusal.
+     *     A service that ignores the header on CompleteMultipartUpload would overwrite: verify it
+     *     once against a throwaway bucket of an S3-compatible service.
+     *   - On any failure (a part, the completion, a refused overwrite) the upload is ABORTED, so
+     *     its parts are not left stored and billed; getLastError() says whether that worked.
+     *   - The file must not change while it is uploaded.
      * - The key is used verbatim (see the class doc).
      *
      * Behaviour of the $overwrite parameter:
      * - If true (default), the object will be overwritten if it already exists in the bucket.
-     * - If false, the method sends the condition `IfNoneMatch = '*'`; if the object already exists,
-     *   the upload is aborted and returns true (getLastError() will indicate that the object already exists).
+     * - If false, the method sends the condition `IfNoneMatch = '*'` (on the completion, for a
+     *   multipart upload); if the object already exists, the upload is aborted and returns true
+     *   (getLastError() will indicate that the object already exists).
      *
      * Return conventions:
      * - S3 disabled (no‑op): returns true (without sending anything).
@@ -1414,6 +1803,12 @@ class S3Storage
         }
 
         $contentType = self::detectMimeFromPath($filePath) ?? 'application/octet-stream';
+
+        $size = @filesize($filePath);
+        if ($size !== false && $size > self::getMultipartThreshold()) {
+            return self::uploadMultipart($client, $bucket, $key, $filePath, $overwrite, $options, $contentType);
+        }
+
         try {
             $args = array_merge([
                 'Bucket'           => $bucket,
@@ -1443,12 +1838,104 @@ class S3Storage
                 self::$lastError = "[AWS S3] upload(): Upload error: The object '{$key}' in bucket '{$bucket}' already exists and overwrite is disabled.";
                 return true;
             }
-            self::$lastError = "[AWS S3] upload(): Error uploading '{$key}' to bucket '{$bucket}': " . $e->getAwsErrorMessage();
+            self::$lastError = "[AWS S3] upload(): Error uploading '{$key}' to bucket '{$bucket}': " . self::awsErrorMessage($e);
             return false;
         } catch (\Throwable $e) {
             self::$lastError = "[AWS S3] upload(): Unexpected error uploading '{$key}' to bucket '{$bucket}': " . $e->getMessage();
             return false;
         }
+    }
+
+    /**
+     * upload() of a file above getMultipartThreshold(): the SDK's MultipartUploader, aborted on
+     * failure. The rules are in upload()'s docblock.
+     *
+     * @param S3Client $client      Ready client.
+     * @param string   $bucket      Validated bucket.
+     * @param string   $key         Object key (extension checked).
+     * @param string   $filePath    Readable local file.
+     * @param bool     $overwrite   False: If-None-Match: * on the completion.
+     * @param array    $options     upload()'s $options (reserved keys already refused).
+     * @param string   $contentType Detected Content-Type ($options['ContentType'] wins).
+     *
+     * @return string|bool The ObjectURL, or true when the service gave none; true when the object
+     *                     exists and $overwrite is false; false on error (lastError set).
+     */
+    private static function uploadMultipart(
+        S3Client $client,
+        string $bucket,
+        string $key,
+        string $filePath,
+        bool $overwrite,
+        array $options,
+        string $contentType
+    ): string|bool {
+        // A checksum VALUE of the whole file would be sent with every part (and the completion),
+        // where S3 reads it as the checksum of that part: refused before anything is sent.
+        foreach (array_keys($options) as $name) {
+            if (is_string($name) && (
+                strcasecmp($name, 'ContentMD5') === 0
+                || (stripos($name, 'Checksum') === 0 && strcasecmp($name, 'ChecksumAlgorithm') !== 0 && strcasecmp($name, 'ChecksumType') !== 0)
+            )) {
+                self::$lastError = "[AWS S3] upload(): \$options['{$name}'] is a checksum of the whole file, which a multipart upload cannot carry (S3 verifies a checksum per part; see upload()). '{$filePath}' is larger than the multipart threshold of " . self::getMultipartThreshold() . " bytes. Nothing was uploaded.";
+                return false;
+            }
+        }
+
+        $uploader = null;
+        try {
+            $uploader = new \Aws\S3\MultipartUploader($client, $filePath, [
+                'bucket'          => $bucket,
+                'key'             => $key,
+                'part_size'       => self::MULTIPART_PART_BYTES,
+                'params'          => array_merge(['ChecksumAlgorithm' => 'SHA256', 'ContentType' => $contentType], $options),
+                'before_complete' => static function (\Aws\CommandInterface $command) use ($overwrite): void {
+                    if (!$overwrite) {
+                        $command['IfNoneMatch'] = '*';
+                    }
+                },
+            ]);
+            $result = $uploader->upload();
+
+            // ObjectURL is the decoded Location of the completion; '' when the service sent none.
+            $url = $result['ObjectURL'] ?? null;
+            return is_string($url) && $url !== '' ? $url : true;
+        } catch (\Throwable $e) {
+            $aws = $e instanceof AwsException ? $e : ($e->getPrevious() instanceof AwsException ? $e->getPrevious() : null);
+            $uploadId = $uploader?->getState()->getId()['UploadId'] ?? null;
+            $cleanup = is_string($uploadId) && $uploadId !== ''
+                ? self::abortAfterFailure($client, $bucket, $key, $uploadId)
+                : '';
+
+            if (!$overwrite && $aws !== null && $aws->getStatusCode() === 412 && $aws->getCommand()->getName() === 'CompleteMultipartUpload') {
+                self::$lastError = "[AWS S3] upload(): Upload error: The object '{$key}' in bucket '{$bucket}' already exists and overwrite is disabled." . $cleanup;
+                return true;
+            }
+
+            $detail = $aws !== null ? self::awsErrorMessage($aws) : trim((string) preg_replace('/\s+/', ' ', $e->getMessage()));
+            self::$lastError = "[AWS S3] upload(): Error uploading '{$key}' to bucket '{$bucket}' (multipart upload): {$detail}" . $cleanup;
+            return false;
+        }
+    }
+
+    /**
+     * Aborts a multipart upload that failed, so its parts are not left stored.
+     *
+     * @return string The sentence to append to getLastError(): whether the parts were removed.
+     */
+    private static function abortAfterFailure(S3Client $client, string $bucket, string $key, string $uploadId): string
+    {
+        try {
+            $client->abortMultipartUpload(['Bucket' => $bucket, 'Key' => $key, 'UploadId' => $uploadId]);
+        } catch (AwsException $e) {
+            if ($e->getStatusCode() !== 404 && $e->getAwsErrorCode() !== 'NoSuchUpload') {
+                return " The incomplete upload '{$uploadId}' could NOT be aborted (" . self::awsErrorMessage($e) . '); remove it with abortMultipartUpload() or a lifecycle rule.';
+            }
+        } catch (\Throwable $e) {
+            return " The incomplete upload '{$uploadId}' could NOT be aborted (" . $e->getMessage() . '); remove it with abortMultipartUpload() or a lifecycle rule.';
+        }
+
+        return ' The incomplete upload was aborted; no part of it is left stored.';
     }
 
     /**
@@ -1616,7 +2103,7 @@ class S3Storage
                 self::$lastError = "[AWS S3] copy(): Error copying: The object '{$toKey}' in bucket '{$toBucket}' already exists and overwrite is disabled.";
                 return false;
             }
-            self::$lastError = "[AWS S3] copy(): Error copying '{$fromKey}' from bucket '{$fromBucket}' to '{$toKey}' in bucket '{$toBucket}': " . $e->getAwsErrorMessage();
+            self::$lastError = "[AWS S3] copy(): Error copying '{$fromKey}' from bucket '{$fromBucket}' to '{$toKey}' in bucket '{$toBucket}': " . self::awsErrorMessage($e);
             return false;
         } catch (\Throwable $e) {
             self::$lastError = "[AWS S3] copy(): Unexpected error copying '{$fromKey}' from bucket '{$fromBucket}' to '{$toKey}' in bucket '{$toBucket}': " . $e->getMessage();
@@ -1764,10 +2251,136 @@ class S3Storage
 
             return true;
         } catch (AwsException $e) {
-            self::$lastError = "[AWS S3] delete(): Error deleting object(s) '{$key}' from bucket '{$bucket}': " . $e->getAwsErrorMessage();
+            self::$lastError = "[AWS S3] delete(): Error deleting object(s) '{$key}' from bucket '{$bucket}': " . self::awsErrorMessage($e);
             return false;
         } catch (\Throwable $e) {
             self::$lastError = "[AWS S3] delete(): Unexpected error deleting object(s) '{$key}' from bucket '{$bucket}': " . $e->getMessage();
+            return false;
+        }
+    }
+
+    /**
+     * Deletes EVERY version of one object on a versioned bucket: the current version, every
+     * noncurrent version and every delete marker of $key, permanently. (delete() only adds a
+     * delete marker there, and the data stays stored and billed.)
+     *
+     * - EXACT key match: ListObjectVersions can only filter by prefix, so every entry listed is
+     *   compared with $key byte for byte, and only equal keys are deleted. "a.pdf" never touches
+     *   "a.pdf.bak" or "a.pdf/x". No extension is required (unlike delete()), and the key is used
+     *   verbatim.
+     * - The listing is followed page by page while it is still on $key: S3 lists keys in
+     *   ascending order and $key comes before every longer key that starts with it, so a page
+     *   whose NextKeyMarker is another key means none of $key's versions are left to list. Each
+     *   page's versions are removed with DeleteObjects (VersionId per entry, at most 1000 per
+     *   request).
+     * - Versions that S3 refuses to delete (Object Lock retention or legal hold, MFA delete,
+     *   AccessDenied) are counted: the rest are still deleted, then the call returns false and
+     *   getLastError() gives the number left and the first refusal. Not atomic.
+     * - On an unversioned bucket the object is listed with VersionId "null" and deleted the same
+     *   way. A key with no version at all returns true (nothing to delete). A version written
+     *   while this runs may survive it.
+     * - Needs s3:ListBucketVersions and s3:DeleteObjectVersion. A service that does not implement
+     *   ListObjectVersions (Cloudflare R2, which has no versioning) makes this return false: use
+     *   delete() there.
+     *
+     * @param string $key    Exact object key; must not be ''.
+     * @param string $bucket Bucket name (optional; uses the class default bucket if empty).
+     *
+     * @return bool True when no version of $key is left (or in no‑op); false on error (getLastError()).
+     */
+    public static function deleteAllVersions(string $key, string $bucket = ''): bool
+    {
+        $client = self::getClient();
+        if (self::isNoOperation()) {
+            return true;
+        } elseif ($client === null) {
+            return false;
+        }
+
+        $bucket = self::requireBucket('deleteAllVersions', $bucket);
+        if ($bucket === false || !self::requireObjectKey('deleteAllVersions', $key, $bucket)) {
+            return false;
+        }
+
+        try {
+            $deleted = 0;
+            $failed = 0;
+            $firstFailure = null;
+            $versionMarker = null;
+
+            do {
+                $args = ['Bucket' => $bucket, 'Prefix' => $key];
+                if ($versionMarker !== null) {
+                    $args['KeyMarker'] = $key;
+                    $args['VersionIdMarker'] = $versionMarker;
+                }
+                $page = $client->listObjectVersions($args);
+
+                $batch = [];
+                foreach (['Versions', 'DeleteMarkers'] as $list) {
+                    foreach ($page[$list] ?? [] as $entry) {
+                        $versionId = $entry['VersionId'] ?? null;
+                        if (($entry['Key'] ?? null) === $key && is_string($versionId) && $versionId !== '') {
+                            $batch[] = ['Key' => $key, 'VersionId' => $versionId];
+                        }
+                    }
+                }
+
+                foreach (array_chunk($batch, 1000) as $chunk) {
+                    // Quiet: the response lists only the versions that FAILED.
+                    $result = $client->deleteObjects([
+                        'Bucket' => $bucket,
+                        'Delete' => ['Objects' => $chunk, 'Quiet' => true],
+                    ]);
+
+                    $errors = $result['Errors'] ?? [];
+                    $failed += count($errors);
+                    $deleted += count($chunk) - count($errors);
+                    if ($firstFailure === null && $errors !== []) {
+                        $firstFailure = $errors[0];
+                    }
+                }
+
+                $previous = $versionMarker;
+                $versionMarker = null;
+                if (!empty($page['IsTruncated'])) {
+                    $nextKey = $page['NextKeyMarker'] ?? null;
+                    $nextVersion = $page['NextVersionIdMarker'] ?? null;
+                    if (!is_string($nextKey) || $nextKey === '') {
+                        self::$lastError = "[AWS S3] deleteAllVersions(): The version listing of '{$key}' in bucket '{$bucket}' is truncated but carries no NextKeyMarker; stopped after deleting {$deleted} version(s).";
+                        return false;
+                    }
+                    if ($nextKey === $key) {
+                        // More of $key's versions may follow. A marker that does not move would loop.
+                        if (!is_string($nextVersion) || $nextVersion === '' || $nextVersion === $previous) {
+                            self::$lastError = "[AWS S3] deleteAllVersions(): The version listing of '{$key}' in bucket '{$bucket}' is truncated but cannot be continued; stopped after deleting {$deleted} version(s).";
+                            return false;
+                        }
+                        $versionMarker = $nextVersion;
+                    }
+                }
+            } while ($versionMarker !== null);
+
+            if ($failed > 0) {
+                self::$lastError = sprintf(
+                    "[AWS S3] deleteAllVersions(): %d version(s) of '%s' in bucket '%s' could NOT be deleted (%d were); first failure: version '%s' — %s: %s",
+                    $failed,
+                    $key,
+                    $bucket,
+                    $deleted,
+                    (string) ($firstFailure['VersionId'] ?? '?'),
+                    (string) ($firstFailure['Code'] ?? '?'),
+                    (string) ($firstFailure['Message'] ?? '')
+                );
+                return false;
+            }
+
+            return true;
+        } catch (AwsException $e) {
+            self::$lastError = "[AWS S3] deleteAllVersions(): Error deleting the versions of '{$key}' from bucket '{$bucket}': " . self::awsErrorMessage($e);
+            return false;
+        } catch (\Throwable $e) {
+            self::$lastError = "[AWS S3] deleteAllVersions(): Unexpected error deleting the versions of '{$key}' from bucket '{$bucket}': " . $e->getMessage();
             return false;
         }
     }
@@ -1931,16 +2544,32 @@ class S3Storage
      *   the key's extension, or use "TEXT"/"STREAM" and write the bytes yourself.
      * - Any unrecognised $mode returns false without contacting S3.
      *
-     * @param string $key   Object key in S3.
-     * @param string $mode  Defines the download mode (see above). One of "TEXT", "STREAM",
-     *                      "DOWNLOAD_TEXT", "DOWNLOAD_STREAM[:MiB]", "SAVE:/path/to/file".
-     *                      Case-insensitive for the mode name itself; the SAVE path is not.
-     * @param string $bucket Bucket name (optional; uses the class default bucket if empty).
+     * $maxBytes BOUNDS THE DOWNLOAD, so an endpoint that answers with more than you expect
+     * (hostile, or simply the wrong object) cannot fill the disk or the memory. NULL (the default)
+     * keeps the unbounded behaviour described above. With a limit, an object larger than
+     * $maxBytes bytes is refused — false, and getLastError() says it is over the limit:
+     * - BEFORE its body is read when the response declares a larger Content-Length;
+     * - WHILE it is read otherwise (no Content-Length, or a body that grows when decoded): the
+     *   transfer stops at the first byte past the limit — what the HTTP layer writes goes through a
+     *   sink that refuses it, so at most $maxBytes bytes of the body are ever written (to
+     *   php://temp, or to SAVE's temporary file).
+     * Nothing over the limit is returned or kept: SAVE leaves the destination untouched and no
+     * temporary file. "DOWNLOAD_STREAM" sends its headers and relays chunks as they arrive, so an
+     * object without a declared size is stopped mid-relay: the client has received the bytes up
+     * to the limit (a truncated download) and the method returns false. 0 accepts only an empty
+     * object. A negative limit is rejected before any request.
+     *
+     * @param string   $key      Object key in S3.
+     * @param string   $mode     Defines the download mode (see above). One of "TEXT", "STREAM",
+     *                           "DOWNLOAD_TEXT", "DOWNLOAD_STREAM[:MiB]", "SAVE:/path/to/file".
+     *                           Case-insensitive for the mode name itself; the SAVE path is not.
+     * @param string   $bucket   Bucket name (optional; uses the class default bucket if empty).
+     * @param int|null $maxBytes The largest object accepted, in bytes; null for no limit.
      *
      * @return mixed File content as string (TEXT), a StreamInterface (STREAM), true when saved
-     *               or sent (SAVE / DOWNLOAD_*), false on error.
+     *               or sent (SAVE / DOWNLOAD_*), false on error (an object over $maxBytes included).
      */
-    public static function download(string $key, string $mode = 'TEXT', string $bucket = ''): mixed
+    public static function download(string $key, string $mode = 'TEXT', string $bucket = '', ?int $maxBytes = null): mixed
     {
         $client = self::getClient();
 
@@ -1984,6 +2613,11 @@ class S3Storage
             }
         }
 
+        if ($maxBytes !== null && $maxBytes < 0) {
+            self::$lastError = "[AWS S3] download(): The byte limit must be 0 or more (null for none), got {$maxBytes}.";
+            return false;
+        }
+
         if (self::isNoOperation()) {
             // no‑op: simulate success on file/output operations; empty string when returning in memory
             return ($realMode === 'SAVE' || $realMode === 'DOWNLOAD_TEXT' || $realMode === 'DOWNLOAD_STREAM') ? true : '';
@@ -2004,6 +2638,7 @@ class S3Storage
             }
         }
 
+        $sink = null;
         try {
             $args = [
                 'Bucket' => $bucket,
@@ -2012,7 +2647,7 @@ class S3Storage
 
             // Save to disk mode
             if ($realMode === 'SAVE') {
-                return self::saveObjectAs($client, $args, $saveAs);
+                return self::saveObjectAs($client, $args, $saveAs, $maxBytes);
             }
 
             // Relay as it arrives instead of buffering the whole object first.
@@ -2020,14 +2655,35 @@ class S3Storage
                 $args['@http'] = ['stream' => true];
             }
 
-            // Retrieve object in memory
-            $res = $client->getObject($args);
+            // Retrieve object in memory. With a limit, into php://temp (as the HTTP layer would use)
+            // behind the byte limit; a streamed response never writes into it, and the relay
+            // below counts instead.
+            if ($maxBytes !== null) {
+                $sink = self::downloadSink(\GuzzleHttp\Psr7\Utils::tryFopen('php://temp', 'w+'), $maxBytes);
+                $res = self::getObjectLimited($client, $args, $sink);
+            } else {
+                $res = $client->getObject($args);
+            }
 
             $body = null;
             if ($realMode === 'TEXT' || $realMode === 'DOWNLOAD_TEXT') {
                 $body = (string)$res['Body'];
             } else {
                 $body = $res['Body'];
+            }
+
+            // Over the limit although the request succeeded: Guzzle's PHP-stream handler stops
+            // QUIETLY when the sink refuses a write (it returns what it has), and a custom handler
+            // may not write into the sink at all.
+            if ($sink !== null) {
+                $size = is_string($body) ? strlen($body) : ($body instanceof \Psr\Http\Message\StreamInterface ? (int) $body->getSize() : 0);
+                if ($sink->exceeded || $size > $maxBytes) {
+                    if ($body instanceof \Psr\Http\Message\StreamInterface) {
+                        $body->close();
+                    }
+                    self::$lastError = self::overLimitMessage($key, $bucket, $maxBytes, $sink->declared);
+                    return false;
+                }
             }
 
             // Send as attachment directly (headers + echo)
@@ -2060,10 +2716,18 @@ class S3Storage
                     }
                     flush();
 
-                    // Stream in blocks
+                    // Stream in blocks; with a limit, the chunk that would cross it is not sent.
                     $chunkSize = $mbStream * 1024 * 1024;
+                    $sent = 0;
                     while (!$body->eof()) {
-                        echo $body->read($chunkSize);
+                        $chunk = $body->read($chunkSize);
+                        if ($maxBytes !== null && strlen($chunk) > $maxBytes - $sent) {
+                            $body->close();
+                            self::$lastError = "[AWS S3] download(): The object '{$key}' in bucket '{$bucket}' is larger than the limit of {$maxBytes} bytes; the relay stopped after {$sent} bytes, so the client received a truncated download.";
+                            return false;
+                        }
+                        $sent += strlen($chunk);
+                        echo $chunk;
                         flush();
                     }
                 }
@@ -2074,12 +2738,150 @@ class S3Storage
             // Return content in memory
             return $body;
         } catch (AwsException $e) {
-            self::$lastError = "[AWS S3] download(): Error downloading '{$key}' from bucket '{$bucket}': " . $e->getAwsErrorMessage();
+            self::$lastError = $sink !== null && $sink->exceeded
+                ? self::overLimitMessage($key, $bucket, $maxBytes, $sink->declared)
+                : "[AWS S3] download(): Error downloading '{$key}' from bucket '{$bucket}': " . self::awsErrorMessage($e);
             return false;
         } catch (\Throwable $e) {
-            self::$lastError = "[AWS S3] download(): Unexpected error downloading '{$key}' from bucket '{$bucket}': " . $e->getMessage();
+            self::$lastError = $sink !== null && $sink->exceeded
+                ? self::overLimitMessage($key, $bucket, $maxBytes, $sink->declared)
+                : "[AWS S3] download(): Unexpected error downloading '{$key}' from bucket '{$bucket}': " . $e->getMessage();
             return false;
         }
+    }
+
+    /**
+     * The sink of a download() bounded by $maxBytes: a stream over $resource that accepts writes
+     * until the next one would cross $maxBytes, then refuses it (returns 0) and every write after
+     * it. cURL aborts the transfer when its write callback takes fewer bytes than it was given;
+     * Guzzle's PHP-stream handler just stops copying — so 'exceeded' must be checked after a call
+     * that succeeded, too.
+     *
+     * Public state: 'exceeded' (bool) — something was refused; 'declared' (?string) — the
+     * Content-Length refused before the body; 'maxBytes' (int). restart() empties it for another
+     * attempt of the same request.
+     *
+     * @param resource $resource A 'w+' stream the accepted bytes go to (php://temp, a file).
+     * @param int      $maxBytes The limit (0 or more).
+     *
+     * @return \Psr\Http\Message\StreamInterface The sink.
+     */
+    private static function downloadSink($resource, int $maxBytes): \Psr\Http\Message\StreamInterface
+    {
+        return new class ($resource, $maxBytes) implements \Psr\Http\Message\StreamInterface {
+            use \GuzzleHttp\Psr7\StreamDecoratorTrait;
+
+            /** @var \Psr\Http\Message\StreamInterface */
+            private $stream;
+
+            /** @var resource */
+            private $resource;
+
+            private int $written = 0;
+
+            public bool $exceeded = false;
+
+            public ?string $declared = null;
+
+            /** @param resource $resource */
+            public function __construct($resource, public readonly int $maxBytes)
+            {
+                $this->resource = $resource;
+                $this->stream = \GuzzleHttp\Psr7\Utils::streamFor($resource);
+            }
+
+            /** Forgets an earlier attempt: no byte written, nothing refused. */
+            public function restart(): void
+            {
+                if (is_resource($this->resource)) {
+                    ftruncate($this->resource, 0);
+                    rewind($this->resource);
+                }
+                $this->written = 0;
+                $this->exceeded = false;
+                $this->declared = null;
+            }
+
+            public function write($string): int
+            {
+                $length = strlen($string);
+                if ($this->exceeded || $length > $this->maxBytes - $this->written) {
+                    $this->exceeded = true;
+                    return 0;
+                }
+                $this->written += $length;
+
+                return $this->stream->write($string);
+            }
+        };
+    }
+
+    /**
+     * GetObject bounded by the downloadSink() $sink (download()'s $maxBytes).
+     *
+     * - '@http' 'sink' is $sink, so the HTTP layer writes the body (and an error body) through it.
+     * - '@http' 'on_headers' refuses a 2xx response that DECLARES a Content-Length over the limit,
+     *   before its body is read: the exception aborts the transfer, with cURL and with the
+     *   PHP-stream handler.
+     * - A middleware at the ATTEMPT step — inside the SDK's retry middleware, so it runs once per
+     *   attempt — restarts the sink before each attempt (a retry would otherwise write after the
+     *   bytes of a failed one), and turns a transfer aborted by the limit into an S3Exception with
+     *   no cause. S3Client retries any request that failed in the HTTP layer as a network error;
+     *   this one would be refused again on every attempt.
+     *
+     * @param S3Client                           $client Ready client.
+     * @param array                              $args   GetObject arguments (Bucket, Key, '@http' …).
+     * @param \Psr\Http\Message\StreamInterface $sink   From downloadSink().
+     *
+     * @return \Aws\ResultInterface The GetObject result; check $sink->exceeded as well.
+     *
+     * @throws AwsException|\Throwable Whatever the request throws.
+     */
+    private static function getObjectLimited(S3Client $client, array $args, \Psr\Http\Message\StreamInterface $sink): \Aws\ResultInterface
+    {
+        $args['@http']['sink'] = $sink;
+        $args['@http']['on_headers'] = static function (\Psr\Http\Message\ResponseInterface $response) use ($sink): void {
+            $status = $response->getStatusCode();
+            $declared = $response->getHeaderLine('Content-Length');
+            if ($status < 200 || $status >= 300 || $declared === '' || !ctype_digit($declared)) {
+                return;
+            }
+            $digits = ltrim($declared, '0');
+            if (strlen($digits) > 18 || (int) $digits > $sink->maxBytes) {
+                $sink->declared = $declared;
+                $sink->exceeded = true;
+                throw new \RuntimeException("The response declares {$declared} bytes, over the limit of {$sink->maxBytes}.");
+            }
+        };
+
+        $command = $client->getCommand('GetObject', $args);
+        $command->getHandlerList()->appendAttempt(
+            static fn (callable $handler): callable => static function (\Aws\CommandInterface $command, ?\Psr\Http\Message\RequestInterface $request = null) use ($handler, $sink) {
+                $sink->restart();
+
+                return $handler($command, $request)->then(
+                    null,
+                    static function ($reason) use ($sink, $command) {
+                        if ($sink->exceeded) {
+                            $reason = new \Aws\S3\Exception\S3Exception('The download was stopped at its byte limit of ' . $sink->maxBytes . '.', $command);
+                        }
+
+                        return \GuzzleHttp\Promise\Create::rejectionFor($reason);
+                    }
+                );
+            },
+            self::DOWNLOAD_LIMIT_MIDDLEWARE
+        );
+
+        return $client->execute($command);
+    }
+
+    /** The getLastError() text of a download refused by its byte limit. */
+    private static function overLimitMessage(string $key, string $bucket, int $maxBytes, ?string $declared): string
+    {
+        return $declared !== null
+            ? "[AWS S3] download(): The object '{$key}' in bucket '{$bucket}' is {$declared} bytes, over the limit of {$maxBytes}; it was not downloaded."
+            : "[AWS S3] download(): The object '{$key}' in bucket '{$bucket}' is larger than the limit of {$maxBytes} bytes; the download was stopped and nothing of it was kept.";
     }
 
     /**
@@ -2109,37 +2911,69 @@ class S3Storage
     /**
      * download()'s SAVE mode: fetches into a sibling temporary file, then renames it over $saveAs.
      *
-     * @param S3Client $client Ready client.
-     * @param array    $args   GetObject arguments (Bucket, Key).
-     * @param string   $saveAs Final destination, already validated by download().
+     * With $maxBytes, the temporary file is opened first and written only through the
+     * downloadSink(): an object over the limit leaves no file behind and $saveAs untouched.
+     *
+     * @param S3Client $client   Ready client.
+     * @param array    $args     GetObject arguments (Bucket, Key).
+     * @param string   $saveAs   Final destination, already validated by download().
+     * @param int|null $maxBytes download()'s byte limit; null for none.
      *
      * @return bool True once $saveAs holds the complete object; false otherwise (lastError set).
      *              On false, $saveAs is exactly as it was before the call.
      *
      * @throws AwsException|\Throwable Anything getObject() throws, after the temporary file is removed.
      */
-    private static function saveObjectAs(S3Client $client, array $args, string $saveAs): bool
+    private static function saveObjectAs(S3Client $client, array $args, string $saveAs, ?int $maxBytes = null): bool
     {
         // Same directory, so the final rename() stays on one filesystem and is atomic.
         $partial = $saveAs . '.' . bin2hex(random_bytes(6)) . '.part';
-        $args['SaveAs'] = $partial;
+        $sink = null;
+        if ($maxBytes === null) {
+            $args['SaveAs'] = $partial;
+        }
 
         try {
-            $result = $client->getObject($args);
+            if ($maxBytes !== null) {
+                $sink = self::downloadSink(\GuzzleHttp\Psr7\Utils::tryFopen($partial, 'w+'), $maxBytes);
+                $result = self::getObjectLimited($client, $args, $sink);
+            } else {
+                $result = $client->getObject($args);
+            }
         } catch (\Throwable $e) {
             // The HTTP layer may still hold the partial file open through the error response;
             // Windows cannot delete an open file.
             if ($e instanceof AwsException) {
                 $e->getResponse()?->getBody()->close();
             }
+            $sink?->close();
             if (is_file($partial)) {
                 @unlink($partial);
+            }
+            if ($sink !== null && $sink->exceeded) {
+                self::$lastError = self::overLimitMessage((string) $args['Key'], (string) $args['Bucket'], $maxBytes, $sink->declared);
+                return false;
             }
             throw $e;
         }
 
         $body = $result['Body'] ?? null;
-        if (!is_file($partial)) {
+        if ($sink !== null) {
+            // A handler that did not write into the sink (a custom or mock one): copy the body
+            // through it, still bounded.
+            if ($body instanceof \Psr\Http\Message\StreamInterface && $body !== $sink) {
+                while (!$sink->exceeded && !$body->eof()) {
+                    $sink->write($body->read(1048576));
+                }
+                $body->close();
+            }
+            $sink->close();
+            if ($sink->exceeded) {
+                @unlink($partial);
+                self::$lastError = self::overLimitMessage((string) $args['Key'], (string) $args['Bucket'], $maxBytes, $sink->declared);
+                return false;
+            }
+        } elseif (!is_file($partial)) {
             // A zero-byte object may never have made the HTTP layer open its sink.
             file_put_contents($partial, $body instanceof \Psr\Http\Message\StreamInterface ? (string) $body : '');
         }
@@ -2260,7 +3094,7 @@ class S3Storage
             } while ($continuation !== null);
             return $files;
         } catch (AwsException $e) {
-            self::$lastError = "[AWS S3] list(): Error listing bucket '{$bucket}', prefix '{$prefix}': " . $e->getAwsErrorMessage();
+            self::$lastError = "[AWS S3] list(): Error listing bucket '{$bucket}', prefix '{$prefix}': " . self::awsErrorMessage($e);
             return false;
         } catch (\Throwable $e) {
             self::$lastError = "[AWS S3] list(): Unexpected error listing bucket '{$bucket}', prefix '{$prefix}': " . $e->getMessage();
@@ -2307,7 +3141,7 @@ class S3Storage
             if ($e->getStatusCode() === 404) {
                 return null; // object not found
             }
-            self::$lastError = "[AWS S3] find(): Error fetching object '{$key}' from bucket '{$bucket}': " . $e->getAwsErrorMessage();
+            self::$lastError = "[AWS S3] find(): Error fetching object '{$key}' from bucket '{$bucket}': " . self::awsErrorMessage($e);
             return false;
         } catch (\Throwable $e) {
             self::$lastError = "[AWS S3] find(): Unexpected error fetching object '{$key}' from bucket '{$bucket}': " . $e->getMessage();
@@ -2389,7 +3223,7 @@ class S3Storage
 
             return (string) $request->getUri();
         } catch (AwsException $e) {
-            self::$lastError = "[AWS S3] presignedGetUrl(): Error presigning '{$key}' in bucket '{$bucket}': " . $e->getAwsErrorMessage();
+            self::$lastError = "[AWS S3] presignedGetUrl(): Error presigning '{$key}' in bucket '{$bucket}': " . self::awsErrorMessage($e);
             return false;
         } catch (\Throwable $e) {
             self::$lastError = "[AWS S3] presignedGetUrl(): Unexpected error presigning '{$key}' in bucket '{$bucket}': " . $e->getMessage();
@@ -2503,7 +3337,7 @@ class S3Storage
 
             return ['url' => (string) $request->getUri(), 'method' => $request->getMethod(), 'headers' => $headers];
         } catch (AwsException $e) {
-            self::$lastError = "[AWS S3] presignedPutRequest(): Error presigning '{$key}' in bucket '{$bucket}': " . $e->getAwsErrorMessage();
+            self::$lastError = "[AWS S3] presignedPutRequest(): Error presigning '{$key}' in bucket '{$bucket}': " . self::awsErrorMessage($e);
             return false;
         } catch (\Throwable $e) {
             self::$lastError = "[AWS S3] presignedPutRequest(): Unexpected error presigning '{$key}' in bucket '{$bucket}': " . $e->getMessage();
@@ -2575,7 +3409,7 @@ class S3Storage
 
             return $uploadId;
         } catch (AwsException $e) {
-            self::$lastError = "[AWS S3] createMultipartUpload(): Error starting the upload of '{$key}' to bucket '{$bucket}': " . $e->getAwsErrorMessage();
+            self::$lastError = "[AWS S3] createMultipartUpload(): Error starting the upload of '{$key}' to bucket '{$bucket}': " . self::awsErrorMessage($e);
             return false;
         } catch (\Throwable $e) {
             self::$lastError = "[AWS S3] createMultipartUpload(): Unexpected error starting the upload of '{$key}' to bucket '{$bucket}': " . $e->getMessage();
@@ -2638,7 +3472,7 @@ class S3Storage
 
             return (string) $request->getUri();
         } catch (AwsException $e) {
-            self::$lastError = "[AWS S3] presignedUploadPartUrl(): Error presigning part {$partNumber} of '{$key}' in bucket '{$bucket}': " . $e->getAwsErrorMessage();
+            self::$lastError = "[AWS S3] presignedUploadPartUrl(): Error presigning part {$partNumber} of '{$key}' in bucket '{$bucket}': " . self::awsErrorMessage($e);
             return false;
         } catch (\Throwable $e) {
             self::$lastError = "[AWS S3] presignedUploadPartUrl(): Unexpected error presigning part {$partNumber} of '{$key}' in bucket '{$bucket}': " . $e->getMessage();
@@ -2720,7 +3554,7 @@ class S3Storage
 
             return array_values($parts);
         } catch (AwsException $e) {
-            self::$lastError = "[AWS S3] listUploadedParts(): Error listing the parts of '{$key}' in bucket '{$bucket}': " . $e->getAwsErrorMessage();
+            self::$lastError = "[AWS S3] listUploadedParts(): Error listing the parts of '{$key}' in bucket '{$bucket}': " . self::awsErrorMessage($e);
             return false;
         } catch (\Throwable $e) {
             self::$lastError = "[AWS S3] listUploadedParts(): Unexpected error listing the parts of '{$key}' in bucket '{$bucket}': " . $e->getMessage();
@@ -2786,7 +3620,7 @@ class S3Storage
 
             return true;
         } catch (AwsException $e) {
-            self::$lastError = "[AWS S3] completeMultipartUpload(): Error completing the upload of '{$key}' to bucket '{$bucket}': " . $e->getAwsErrorMessage();
+            self::$lastError = "[AWS S3] completeMultipartUpload(): Error completing the upload of '{$key}' to bucket '{$bucket}': " . self::awsErrorMessage($e);
             return false;
         } catch (\Throwable $e) {
             self::$lastError = "[AWS S3] completeMultipartUpload(): Unexpected error completing the upload of '{$key}' to bucket '{$bucket}': " . $e->getMessage();
@@ -2833,7 +3667,7 @@ class S3Storage
                 self::$lastError = "[AWS S3] abortMultipartUpload(): No such upload for '{$key}' in bucket '{$bucket}' (already completed or aborted); nothing is pending under it.";
                 return true;
             }
-            self::$lastError = "[AWS S3] abortMultipartUpload(): Error aborting the upload of '{$key}' to bucket '{$bucket}': " . $e->getAwsErrorMessage();
+            self::$lastError = "[AWS S3] abortMultipartUpload(): Error aborting the upload of '{$key}' to bucket '{$bucket}': " . self::awsErrorMessage($e);
             return false;
         } catch (\Throwable $e) {
             self::$lastError = "[AWS S3] abortMultipartUpload(): Unexpected error aborting the upload of '{$key}' to bucket '{$bucket}': " . $e->getMessage();
@@ -2883,7 +3717,7 @@ class S3Storage
             if ($e->getStatusCode() === 404) {
                 return null;
             }
-            self::$lastError = "[AWS S3] getMetadata(): Error reading the metadata of '{$key}' in bucket '{$bucket}': " . $e->getAwsErrorMessage();
+            self::$lastError = "[AWS S3] getMetadata(): Error reading the metadata of '{$key}' in bucket '{$bucket}': " . self::awsErrorMessage($e);
             return false;
         } catch (\Throwable $e) {
             self::$lastError = "[AWS S3] getMetadata(): Unexpected error reading the metadata of '{$key}' in bucket '{$bucket}': " . $e->getMessage();
@@ -2959,7 +3793,7 @@ class S3Storage
         } catch (AwsException $e) {
             self::$lastError = $e->getStatusCode() === 404
                 ? "[AWS S3] setMetadata(): The object '{$key}' does not exist in bucket '{$bucket}'."
-                : "[AWS S3] setMetadata(): Error reading '{$key}' in bucket '{$bucket}': " . $e->getAwsErrorMessage();
+                : "[AWS S3] setMetadata(): Error reading '{$key}' in bucket '{$bucket}': " . self::awsErrorMessage($e);
             return false;
         } catch (\Throwable $e) {
             self::$lastError = "[AWS S3] setMetadata(): Unexpected error reading '{$key}' in bucket '{$bucket}': " . $e->getMessage();
@@ -3008,7 +3842,7 @@ class S3Storage
                 self::$lastError = "[AWS S3] setMetadata(): The object '{$key}' in bucket '{$bucket}' changed while its metadata was being replaced; nothing was changed. Read it again and retry.";
                 return false;
             }
-            self::$lastError = "[AWS S3] setMetadata(): Error replacing the metadata of '{$key}' in bucket '{$bucket}': " . $e->getAwsErrorMessage();
+            self::$lastError = "[AWS S3] setMetadata(): Error replacing the metadata of '{$key}' in bucket '{$bucket}': " . self::awsErrorMessage($e);
             return false;
         } catch (\Throwable $e) {
             self::$lastError = "[AWS S3] setMetadata(): Unexpected error replacing the metadata of '{$key}' in bucket '{$bucket}': " . $e->getMessage();
@@ -3191,6 +4025,24 @@ class S3Storage
         ksort($sorted);
 
         return array_values($sorted);
+    }
+
+    /**
+     * The detail of an AwsException for getLastError(), on one line.
+     *
+     * The service's own message when there is one. A failure with no service answer — a refused
+     * connection, a pinned connection refusing an unpinned host, a redirect that is not followed —
+     * has none (getAwsErrorMessage() is null), and used to leave the detail EMPTY; the transport's
+     * message (the exception the SDK wrapped) is given instead.
+     */
+    private static function awsErrorMessage(AwsException $e): string
+    {
+        $message = $e->getAwsErrorMessage();
+        if (!is_string($message) || $message === '') {
+            $message = $e->getPrevious()?->getMessage() ?? $e->getMessage();
+        }
+
+        return trim((string) preg_replace('/\s+/', ' ', (string) $message));
     }
 
     /**

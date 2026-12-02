@@ -3180,4 +3180,586 @@ final class S3StorageTest extends TestCase
         $this->assertSame(self::AWS_NO_OVERWRITE_HEADERS, $this->copyObjectDestinationHeaders(0), 'AWS: If-None-Match only');
         $this->assertSame(self::expectedCopyParams('SHA256'), $this->copyObjectParams(0));
     }
+
+    // =====================================================================
+    // Connection hardening: setFollowRedirects() / setPinnedAddresses(). What they do on the wire
+    // is in S3StorageConnectionTest (a loopback server); here, the settings themselves.
+    // =====================================================================
+
+    public function testRedirectsAreFollowedByDefaultAndTheSettersDropTheCachedClient(): void
+    {
+        $this->assertTrue(S3Storage::getFollowRedirects(), "the SDK's default");
+        $this->assertNull(S3Storage::getPinnedAddresses());
+
+        self::buildClientOffline();
+        S3Storage::setFollowRedirects(false);
+        $this->assertNull(self::peekClient(), 'the HTTP handler is baked into the client');
+        $this->assertFalse(S3Storage::getFollowRedirects());
+
+        self::buildClientOffline();
+        $this->assertTrue(S3Storage::setPinnedAddresses(['s3.example.com:443:203.0.113.9']));
+        $this->assertNull(self::peekClient());
+
+        S3Storage::reset();
+        $this->assertTrue(S3Storage::getFollowRedirects(), 'reset() restores the default');
+        $this->assertNull(S3Storage::getPinnedAddresses(), 'reset() unpins');
+    }
+
+    public function testPinningTurnsRedirectsOffWhateverSetFollowRedirectsSays(): void
+    {
+        S3Storage::setFollowRedirects(true);
+        $this->assertTrue(S3Storage::setPinnedAddresses([]));
+        $this->assertFalse(S3Storage::getFollowRedirects());
+
+        $this->assertTrue(S3Storage::setPinnedAddresses(null));
+        $this->assertTrue(S3Storage::getFollowRedirects());
+    }
+
+    public function testThePinsOfResolvePublicUrlAreTakenAsTheyAre(): void
+    {
+        $target = \VD\PHPHelper\HTTP::resolvePublicUrl('https://S3.Example.com/', [
+            'resolver' => static fn (string $host): array => ['8.8.8.8', '2001:4860:4860::8888'],
+        ]);
+
+        $this->assertTrue(S3Storage::setPinnedAddresses($target['curlResolve']));
+        $this->assertSame(['s3.example.com:443:8.8.8.8,[2001:4860:4860::8888]'], S3Storage::getPinnedAddresses());
+    }
+
+    public function testPinnedAddressesAreStoredWithALowercaseHost(): void
+    {
+        $this->assertTrue(S3Storage::setPinnedAddresses([
+            'Bucket.S3.Example.COM:443:203.0.113.9',
+            'minio_1:9000:10.0.0.5,10.0.0.6',
+        ]));
+
+        $this->assertSame(['bucket.s3.example.com:443:203.0.113.9', 'minio_1:9000:10.0.0.5,10.0.0.6'], S3Storage::getPinnedAddresses());
+    }
+
+    /** @return array<string, array{0: mixed}> */
+    public static function invalidPinProvider(): array
+    {
+        return [
+            'not a string'               => [443],
+            'no address'                 => ['s3.example.com:443:'],
+            'no port'                    => ['s3.example.com::203.0.113.9'],
+            'only host and port'         => ['s3.example.com:443'],
+            'port 0'                     => ['s3.example.com:0:203.0.113.9'],
+            'port over 65535'            => ['s3.example.com:65536:203.0.113.9'],
+            'port with a leading zero'   => ['s3.example.com:0443:203.0.113.9'],
+            'curl removal form'          => ['-s3.example.com:443'],
+            'curl timeout form'          => ['+s3.example.com:443:203.0.113.9'],
+            'wildcard host'              => ['*:443:203.0.113.9'],
+            'host with a space'          => ['s3 example.com:443:203.0.113.9'],
+            'host with a CRLF'           => ["s3.example.com\r\n:443:203.0.113.9"],
+            'IP address as host'         => ['203.0.113.1:443:203.0.113.9'],
+            'IPv6 literal as host'       => ['[2001:db8::1]:443:203.0.113.9'],
+            'IPv6 address unbracketed'   => ['s3.example.com:443:2001:db8::9'],
+            'not an address'             => ['s3.example.com:443:s3.internal'],
+            'empty address in the list'  => ['s3.example.com:443:203.0.113.9,'],
+            'IPv4 in brackets'           => ['s3.example.com:443:[203.0.113.9]'],
+            'trailing newline'           => ["s3.example.com:443:203.0.113.9\n"],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('invalidPinProvider')]
+    public function testAnInvalidPinIsRefusedAndThePreviousPinsKept(mixed $entry): void
+    {
+        $this->assertTrue(S3Storage::setPinnedAddresses(['s3.example.com:443:203.0.113.9']));
+
+        $this->assertFalse(S3Storage::setPinnedAddresses(['other.example.com:443:203.0.113.10', $entry]));
+        $error = (string) S3Storage::getLastError();
+        $this->assertStringStartsWith('[AWS S3] setPinnedAddresses(): Entry 1 ', $error);
+        $this->assertStringEndsWith('Nothing was changed.', $error);
+        $this->assertStringNotContainsString("\n", $error, 'one log line');
+        $this->assertSame(['s3.example.com:443:203.0.113.9'], S3Storage::getPinnedAddresses());
+    }
+
+    public function testTheSameHostAndPortCannotBePinnedTwice(): void
+    {
+        $this->assertFalse(S3Storage::setPinnedAddresses(['s3.example.com:443:203.0.113.9', 'S3.example.com:443:203.0.113.10']));
+        $this->assertStringContainsString("pins 's3.example.com:443' a second time", (string) S3Storage::getLastError());
+        $this->assertNull(S3Storage::getPinnedAddresses());
+
+        $this->assertTrue(S3Storage::setPinnedAddresses(['s3.example.com:443:203.0.113.9', 's3.example.com:8443:203.0.113.9']), 'another port is another entry');
+    }
+
+    // =====================================================================
+    // upload() of a file above the multipart threshold (MockHandler)
+    // =====================================================================
+
+    /** S3's smallest part, the lowest multipart threshold. */
+    private const FIVE_MIB = 5242880;
+
+    /** upload()'s part size. */
+    private const PART_BYTES = 8388608;
+
+    /** A temp file of $bytes deterministic bytes; no two 64 KiB blocks of it are equal. */
+    private function bigTempFile(int $bytes): string
+    {
+        $path = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 's3storage_test_' . bin2hex(random_bytes(8)) . '.bin';
+        $this->tempFiles[] = $path;
+        $handle = fopen($path, 'wb');
+        $block = '';
+        for ($i = 0; strlen($block) < 65536; $i++) {
+            $block .= hash('sha512', 'block|' . $i, true);
+        }
+        for ($n = 0, $left = $bytes; $left > 0; $n++, $left -= strlen($block)) {
+            $numbered = pack('N', $n) . substr($block, 4);
+            fwrite($handle, $left >= strlen($numbered) ? $numbered : substr($numbered, 0, $left));
+        }
+        fclose($handle);
+
+        return $path;
+    }
+
+    /** An UploadPart answer: an ETag per part, and the checksum the request carried (as S3 echoes it). */
+    private static function uploadPartResult(): \Closure
+    {
+        return static fn ($cmd, $req) => new Result([
+            'ETag' => '"etag-' . $cmd['PartNumber'] . '"',
+            'ChecksumSHA256' => $req->getHeaderLine('x-amz-checksum-sha256'),
+        ]);
+    }
+
+    public function testTheMultipartThresholdDefaultsToThePutObjectLimitAndIsBounded(): void
+    {
+        $this->assertSame(5368709120, S3Storage::getMultipartThreshold());
+
+        $this->assertFalse(S3Storage::setMultipartThreshold(self::FIVE_MIB - 1));
+        $this->assertStringContainsString('must be from 5242880 (5 MiB) to 5368709120', (string) S3Storage::getLastError());
+        $this->assertFalse(S3Storage::setMultipartThreshold(5368709121), 'above what one PutObject may store');
+        $this->assertSame(5368709120, S3Storage::getMultipartThreshold(), 'a refused value keeps the previous one');
+
+        $this->assertTrue(S3Storage::setMultipartThreshold(self::FIVE_MIB));
+        $this->assertSame(self::FIVE_MIB, S3Storage::getMultipartThreshold());
+        S3Storage::reset();
+        $this->assertSame(5368709120, S3Storage::getMultipartThreshold());
+
+        $this->assertTrue(S3Storage::setMultipartThreshold(self::FIVE_MIB));
+        $this->assertTrue(S3Storage::setMultipartThreshold(null));
+        $this->assertSame(5368709120, S3Storage::getMultipartThreshold());
+    }
+
+    public function testAFileAtTheThresholdIsOnePutObjectAndOneByteMoreGoesMultipart(): void
+    {
+        $this->assertTrue(S3Storage::setMultipartThreshold(self::FIVE_MIB));
+        $this->installMockS3([
+            new Result([]),                                   // PutObject
+            new Result(['UploadId' => 'MPU-1']), self::uploadPartResult(), new Result(['Location' => 'https://x/big.bin']),
+        ]);
+
+        $this->assertIsString(S3Storage::upload('big.bin', $this->bigTempFile(self::FIVE_MIB)));
+        $this->assertSame(['PutObject'], $this->awsCommands);
+
+        $this->assertSame('https://x/big.bin', S3Storage::upload('big.bin', $this->bigTempFile(self::FIVE_MIB + 1)));
+        $this->assertSame(['PutObject', 'CreateMultipartUpload', 'UploadPart', 'CompleteMultipartUpload'], $this->awsCommands);
+    }
+
+    public function testAMultipartUploadSendsEveryPartWithItsOwnChecksumAndCompletesWithThem(): void
+    {
+        $this->assertTrue(S3Storage::setMultipartThreshold(self::FIVE_MIB));
+        $file = $this->bigTempFile(2 * self::PART_BYTES + 1000);
+        $this->installMockS3([
+            new Result(['UploadId' => 'MPU-1']),
+            self::uploadPartResult(), self::uploadPartResult(), self::uploadPartResult(),
+            new Result(['Location' => 'https://' . self::TEST_BUCKET . '.s3.amazonaws.com/videos/big.bin']),
+        ]);
+
+        $url = S3Storage::upload('videos/big.bin', $file, true, ['ContentType' => 'video/mp4', 'Metadata' => ['owner' => '42'], 'StorageClass' => 'STANDARD_IA']);
+
+        $this->assertSame('https://' . self::TEST_BUCKET . '.s3.amazonaws.com/videos/big.bin', $url);
+        $this->assertSame(['CreateMultipartUpload', 'UploadPart', 'UploadPart', 'UploadPart', 'CompleteMultipartUpload'], $this->awsCommands);
+        $this->assertNull(S3Storage::getLastError());
+
+        $create = $this->awsRequests['CreateMultipartUpload'][0];
+        $this->assertSame('SHA256', $create->getHeaderLine('x-amz-checksum-algorithm'));
+        $this->assertSame('video/mp4', $create->getHeaderLine('Content-Type'));
+        $this->assertSame('42', $create->getHeaderLine('x-amz-meta-owner'));
+        $this->assertSame('STANDARD_IA', $create->getHeaderLine('x-amz-storage-class'));
+        $this->assertStringEndsWith('/videos/big.bin?uploads', (string) $create->getUri());
+
+        $bytes = (string) file_get_contents($file);
+        $expectedParts = [];
+        foreach ($this->awsRequests['UploadPart'] as $i => $request) {
+            $number = $i + 1;
+            $slice = substr($bytes, $i * self::PART_BYTES, self::PART_BYTES);
+            $checksum = base64_encode(hash('sha256', $slice, true));
+            $this->assertSame($number, $this->awsParams['UploadPart'][$i]['PartNumber']);
+            $this->assertSame('MPU-1', $this->awsParams['UploadPart'][$i]['UploadId']);
+            $this->assertSame((string) strlen($slice), $request->getHeaderLine('Content-Length'), "part {$number}");
+            $this->assertSame($checksum, $request->getHeaderLine('x-amz-checksum-sha256'), "part {$number} carries the SHA-256 of its own bytes");
+            $this->assertFalse($request->hasHeader('x-amz-meta-owner'), 'metadata belongs to the upload, not the parts');
+            $this->assertFalse($request->hasHeader('If-None-Match'));
+            $expectedParts[] = ['PartNumber' => $number, 'ETag' => '"etag-' . $number . '"', 'ChecksumSHA256' => $checksum];
+        }
+        $this->assertSame([self::PART_BYTES, self::PART_BYTES, 1000], array_map(static fn (array $p): int => $p['ContentLength'], $this->awsParams['UploadPart']));
+
+        $this->assertCount(3, array_unique(array_column($expectedParts, 'ChecksumSHA256')), 'premise: three different parts');
+        $complete = $this->awsParams['CompleteMultipartUpload'][0];
+        $this->assertSame($expectedParts, array_values($complete['MultipartUpload']['Parts']));
+        $completeBody = (string) $this->awsRequests['CompleteMultipartUpload'][0]->getBody();
+        foreach ($expectedParts as $part) {
+            $this->assertStringContainsString('<Part><PartNumber>' . $part['PartNumber'] . '</PartNumber><ETag>&quot;etag-' . $part['PartNumber'] . '&quot;</ETag><ChecksumSHA256>' . $part['ChecksumSHA256'] . '</ChecksumSHA256></Part>', $completeBody);
+        }
+        $this->assertSame('MPU-1', $complete['UploadId']);
+        $this->assertArrayNotHasKey('IfNoneMatch', $complete, 'overwriting: no condition');
+        $this->assertArrayNotHasKey('PutObject', $this->awsParams);
+    }
+
+    public function testANoOverwriteMultipartUploadConditionsTheCompletionOnly(): void
+    {
+        $this->assertTrue(S3Storage::setMultipartThreshold(self::FIVE_MIB));
+        $this->installMockS3([new Result(['UploadId' => 'MPU-1']), self::uploadPartResult(), new Result(['Location' => 'https://x/big.bin'])]);
+
+        $this->assertSame('https://x/big.bin', S3Storage::upload('big.bin', $this->bigTempFile(self::FIVE_MIB + 1), false));
+
+        $this->assertSame('*', $this->awsRequests['CompleteMultipartUpload'][0]->getHeaderLine('If-None-Match'));
+        $this->assertFalse($this->awsRequests['CreateMultipartUpload'][0]->hasHeader('If-None-Match'));
+        $this->assertFalse($this->awsRequests['UploadPart'][0]->hasHeader('If-None-Match'));
+    }
+
+    /** As with one PutObject, an existing key under no-overwrite is a benign true — and the parts go. */
+    public function testAnExistingKeyUnderNoOverwriteReturnsTrueAndAbortsTheUpload(): void
+    {
+        $this->assertTrue(S3Storage::setMultipartThreshold(self::FIVE_MIB));
+        $this->installMockS3([
+            new Result(['UploadId' => 'MPU-1']), self::uploadPartResult(),
+            self::awsFailure(412, 'Precondition Failed'), // CompleteMultipartUpload
+            new Result([]),                               // AbortMultipartUpload
+        ]);
+
+        $this->assertTrue(S3Storage::upload('big.bin', $this->bigTempFile(self::FIVE_MIB + 1), false));
+
+        $this->assertSame(['CreateMultipartUpload', 'UploadPart', 'CompleteMultipartUpload', 'AbortMultipartUpload'], $this->awsCommands);
+        $this->assertSame('MPU-1', $this->awsParams['AbortMultipartUpload'][0]['UploadId']);
+        $this->assertSame(
+            "[AWS S3] upload(): Upload error: The object 'big.bin' in bucket '" . self::TEST_BUCKET . "' already exists and overwrite is disabled. The incomplete upload was aborted; no part of it is left stored.",
+            S3Storage::getLastError()
+        );
+    }
+
+    public function testAFailedPartFailsTheUploadAndAbortsIt(): void
+    {
+        $this->assertTrue(S3Storage::setMultipartThreshold(self::FIVE_MIB));
+        $this->installMockS3([
+            new Result(['UploadId' => 'MPU-1']),
+            self::uploadPartResult(), self::awsFailure(500, 'Internal Error'), self::uploadPartResult(),
+            new Result([]), // AbortMultipartUpload
+        ]);
+
+        $this->assertFalse(S3Storage::upload('big.bin', $this->bigTempFile(2 * self::PART_BYTES + 1000)));
+
+        $this->assertSame(['CreateMultipartUpload', 'UploadPart', 'UploadPart', 'UploadPart', 'AbortMultipartUpload'], $this->awsCommands);
+        $this->assertArrayNotHasKey('CompleteMultipartUpload', $this->awsParams, 'never completed with a part missing');
+        $error = (string) S3Storage::getLastError();
+        $this->assertStringStartsWith("[AWS S3] upload(): Error uploading 'big.bin' to bucket '" . self::TEST_BUCKET . "' (multipart upload): ", $error);
+        $this->assertStringContainsString('Part 2', $error);
+        $this->assertStringEndsWith('The incomplete upload was aborted; no part of it is left stored.', $error);
+        $this->assertStringNotContainsString("\n", $error, 'one log line');
+    }
+
+    public function testAnUploadThatCannotBeAbortedSaysSo(): void
+    {
+        $this->assertTrue(S3Storage::setMultipartThreshold(self::FIVE_MIB));
+        $this->installMockS3([
+            new Result(['UploadId' => 'MPU-7']),
+            self::uploadPartResult(),
+            self::awsFailure(500, 'We encountered an internal error'), // CompleteMultipartUpload
+            self::awsFailure(403, 'Access Denied'),                     // AbortMultipartUpload
+        ]);
+
+        $this->assertFalse(S3Storage::upload('big.bin', $this->bigTempFile(self::FIVE_MIB + 1)));
+
+        $error = (string) S3Storage::getLastError();
+        $this->assertStringContainsString('(multipart upload): We encountered an internal error', $error);
+        $this->assertStringContainsString("The incomplete upload 'MPU-7' could NOT be aborted (Access Denied); remove it with abortMultipartUpload() or a lifecycle rule.", $error);
+    }
+
+    public function testAFailedStartAbortsNothing(): void
+    {
+        $this->assertTrue(S3Storage::setMultipartThreshold(self::FIVE_MIB));
+        $this->installMockS3([self::awsFailure(403, 'Access Denied')]);
+
+        $this->assertFalse(S3Storage::upload('big.bin', $this->bigTempFile(self::FIVE_MIB + 1)));
+        $this->assertSame(['CreateMultipartUpload'], $this->awsCommands);
+        $this->assertStringEndsWith('(multipart upload): Access Denied', (string) S3Storage::getLastError());
+    }
+
+    /** @return array<string, array{0: string}> */
+    public static function wholeFileChecksumProvider(): array
+    {
+        return [
+            'ChecksumSHA256'          => ['ChecksumSHA256'],
+            'ChecksumCRC32'           => ['ChecksumCRC32'],
+            'ChecksumCRC64NVME'       => ['ChecksumCRC64NVME'],
+            'ContentMD5'              => ['ContentMD5'],
+            'lowercase checksumsha1'  => ['checksumsha1'],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('wholeFileChecksumProvider')]
+    public function testAWholeFileChecksumValueIsRefusedForAMultipartUpload(string $option): void
+    {
+        $this->assertTrue(S3Storage::setMultipartThreshold(self::FIVE_MIB));
+        $this->installMockS3([]);
+        $file = $this->bigTempFile(self::FIVE_MIB + 1);
+
+        $this->assertFalse(S3Storage::upload('big.bin', $file, true, [$option => 'AAAA']));
+        $this->assertStringContainsString("\$options['{$option}'] is a checksum of the whole file, which a multipart upload cannot carry", (string) S3Storage::getLastError());
+        $this->assertStringEndsWith('Nothing was uploaded.', (string) S3Storage::getLastError());
+        $this->assertSame([], $this->awsCommands, 'refused before any request');
+    }
+
+    public function testTheChecksumAlgorithmAndTypeOfAMultipartUploadCanBeChosen(): void
+    {
+        $this->assertTrue(S3Storage::setMultipartThreshold(self::FIVE_MIB));
+        $this->installMockS3([new Result(['UploadId' => 'MPU-1']), static fn ($cmd, $req) => new Result(['ETag' => '"e1"']), new Result([])]);
+
+        $this->assertTrue(S3Storage::upload('big.bin', $this->bigTempFile(self::FIVE_MIB + 1), true, ['ChecksumAlgorithm' => 'CRC32', 'ChecksumType' => 'FULL_OBJECT']));
+
+        $create = $this->awsRequests['CreateMultipartUpload'][0];
+        $this->assertSame('CRC32', $create->getHeaderLine('x-amz-checksum-algorithm'));
+        $this->assertSame('FULL_OBJECT', $create->getHeaderLine('x-amz-checksum-type'));
+        $this->assertTrue($this->awsRequests['UploadPart'][0]->hasHeader('x-amz-checksum-crc32'));
+        $this->assertFalse($this->awsRequests['UploadPart'][0]->hasHeader('x-amz-checksum-sha256'));
+    }
+
+    public function testServerSideEncryptionOptionsGoWhereS3NeedsThem(): void
+    {
+        $this->assertTrue(S3Storage::setMultipartThreshold(self::FIVE_MIB));
+        $file = $this->bigTempFile(self::FIVE_MIB + 1);
+        $customerKey = str_repeat('k', 32);
+        $this->installMockS3([
+            new Result(['UploadId' => 'MPU-1']), self::uploadPartResult(), new Result([]),
+            new Result(['UploadId' => 'MPU-2']), self::uploadPartResult(), new Result([]),
+        ]);
+
+        // SSE-KMS: an attribute of the upload, set once.
+        $this->assertTrue(S3Storage::upload('big.bin', $file, true, ['ServerSideEncryption' => 'aws:kms', 'SSEKMSKeyId' => 'alias/files', 'BucketKeyEnabled' => true]));
+        $this->assertSame('aws:kms', $this->awsRequests['CreateMultipartUpload'][0]->getHeaderLine('x-amz-server-side-encryption'));
+        $this->assertSame('alias/files', $this->awsRequests['CreateMultipartUpload'][0]->getHeaderLine('x-amz-server-side-encryption-aws-kms-key-id'));
+        $this->assertFalse($this->awsRequests['UploadPart'][0]->hasHeader('x-amz-server-side-encryption'));
+
+        // SSE-C: the key must accompany every part and the completion as well.
+        $this->assertTrue(S3Storage::upload('big.bin', $file, true, ['SSECustomerAlgorithm' => 'AES256', 'SSECustomerKey' => $customerKey]));
+        foreach (['CreateMultipartUpload', 'UploadPart', 'CompleteMultipartUpload'] as $command) {
+            $request = $this->awsRequests[$command][1];
+            $this->assertSame('AES256', $request->getHeaderLine('x-amz-server-side-encryption-customer-algorithm'), $command);
+            $this->assertSame(base64_encode($customerKey), $request->getHeaderLine('x-amz-server-side-encryption-customer-key'), $command);
+        }
+    }
+
+    public function testAMultipartUploadStillRefusesReservedOptionsAndAMissingExtension(): void
+    {
+        $this->assertTrue(S3Storage::setMultipartThreshold(self::FIVE_MIB));
+        $this->installMockS3([]);
+        $file = $this->bigTempFile(self::FIVE_MIB + 1);
+
+        $this->assertFalse(S3Storage::upload('big.bin', $file, false, ['IfNoneMatch' => '*']));
+        $this->assertFalse(S3Storage::upload('big.bin', $file, true, ['Bucket' => 'other-bucket']));
+        $this->assertFalse(S3Storage::upload('big', $file));
+        $this->assertSame([], $this->awsCommands);
+    }
+
+    // =====================================================================
+    // deleteAllVersions() (MockHandler)
+    // =====================================================================
+
+    /** The DeleteObjects entries of call $i. @return list<array{Key: string, VersionId: string}> */
+    private function deletedVersions(int $i): array
+    {
+        return $this->awsParams['DeleteObjects'][$i]['Delete']['Objects'];
+    }
+
+    public function testDeleteAllVersionsRemovesEveryVersionAndDeleteMarkerOfTheExactKeyOnly(): void
+    {
+        $this->installMockS3([
+            new Result([
+                'Versions' => [
+                    ['Key' => 'a.pdf', 'VersionId' => 'v3', 'IsLatest' => true],
+                    ['Key' => 'a.pdf', 'VersionId' => 'v2'],
+                    ['Key' => 'a.pdf.bak', 'VersionId' => 'b1'],
+                    ['Key' => 'a.pdf/inner.txt', 'VersionId' => 'i1'],
+                ],
+                'DeleteMarkers' => [
+                    ['Key' => 'a.pdf', 'VersionId' => 'd1'],
+                    ['Key' => 'a.pdf.bak', 'VersionId' => 'd2'],
+                ],
+                'IsTruncated' => false,
+            ]),
+            new Result([]), // DeleteObjects
+        ]);
+
+        $this->assertTrue(S3Storage::deleteAllVersions('a.pdf'));
+
+        $this->assertSame(['ListObjectVersions', 'DeleteObjects'], $this->awsCommands);
+        $this->assertSame(['Bucket' => self::TEST_BUCKET, 'Prefix' => 'a.pdf'], array_intersect_key($this->awsParams['ListObjectVersions'][0], ['Bucket' => 1, 'Prefix' => 1, 'KeyMarker' => 1, 'VersionIdMarker' => 1]));
+        $this->assertSame([
+            ['Key' => 'a.pdf', 'VersionId' => 'v3'],
+            ['Key' => 'a.pdf', 'VersionId' => 'v2'],
+            ['Key' => 'a.pdf', 'VersionId' => 'd1'],
+        ], $this->deletedVersions(0));
+        $this->assertTrue($this->awsParams['DeleteObjects'][0]['Delete']['Quiet']);
+        $this->assertNull(S3Storage::getLastError());
+    }
+
+    public function testDeleteAllVersionsFollowsThePagesWhileTheyAreStillOnTheKey(): void
+    {
+        $this->installMockS3([
+            new Result([
+                'Versions' => [['Key' => 'a.pdf', 'VersionId' => 'v4'], ['Key' => 'a.pdf', 'VersionId' => 'v3']],
+                'IsTruncated' => true, 'NextKeyMarker' => 'a.pdf', 'NextVersionIdMarker' => 'v3',
+            ]),
+            new Result([]),
+            new Result([
+                'Versions' => [['Key' => 'a.pdf', 'VersionId' => 'v2'], ['Key' => 'a.pdf.x', 'VersionId' => 'x1']],
+                'DeleteMarkers' => [['Key' => 'a.pdf', 'VersionId' => 'd1']],
+                // Past the key: a.pdf has nothing left to list, whatever follows.
+                'IsTruncated' => true, 'NextKeyMarker' => 'a.pdf.x', 'NextVersionIdMarker' => 'x1',
+            ]),
+            new Result([]),
+        ]);
+
+        $this->assertTrue(S3Storage::deleteAllVersions('a.pdf'));
+
+        $this->assertSame(['ListObjectVersions', 'DeleteObjects', 'ListObjectVersions', 'DeleteObjects'], $this->awsCommands, 'no third page is asked for');
+        $this->assertSame(['a.pdf', 'v3'], [$this->awsParams['ListObjectVersions'][1]['KeyMarker'], $this->awsParams['ListObjectVersions'][1]['VersionIdMarker']]);
+        $this->assertSame([['Key' => 'a.pdf', 'VersionId' => 'v4'], ['Key' => 'a.pdf', 'VersionId' => 'v3']], $this->deletedVersions(0));
+        $this->assertSame([['Key' => 'a.pdf', 'VersionId' => 'v2'], ['Key' => 'a.pdf', 'VersionId' => 'd1']], $this->deletedVersions(1));
+    }
+
+    public function testDeleteAllVersionsOfAKeyWithNoVersionDeletesNothingAndSucceeds(): void
+    {
+        $this->installMockS3([new Result(['Versions' => [['Key' => 'a.pdf.bak', 'VersionId' => 'b1']], 'IsTruncated' => false])]);
+
+        $this->assertTrue(S3Storage::deleteAllVersions('a.pdf'));
+        $this->assertSame(['ListObjectVersions'], $this->awsCommands);
+    }
+
+    public function testDeleteAllVersionsSendsAtMost1000VersionsPerRequest(): void
+    {
+        $versions = [];
+        for ($i = 0; $i < 1001; $i++) {
+            $versions[] = ['Key' => 'a.pdf', 'VersionId' => 'v' . $i];
+        }
+        $this->installMockS3([new Result(['Versions' => $versions, 'IsTruncated' => false]), new Result([]), new Result([])]);
+
+        $this->assertTrue(S3Storage::deleteAllVersions('a.pdf'));
+        $this->assertCount(1000, $this->deletedVersions(0));
+        $this->assertSame([['Key' => 'a.pdf', 'VersionId' => 'v1000']], $this->deletedVersions(1));
+    }
+
+    public function testDeleteAllVersionsReportsTheVersionsS3RefusedToDelete(): void
+    {
+        $this->installMockS3([
+            new Result(['Versions' => [['Key' => 'a.pdf', 'VersionId' => 'v2'], ['Key' => 'a.pdf', 'VersionId' => 'v1']], 'IsTruncated' => false]),
+            new Result(['Errors' => [['Key' => 'a.pdf', 'VersionId' => 'v1', 'Code' => 'AccessDenied', 'Message' => 'Object is WORM protected']]]),
+        ]);
+
+        $this->assertFalse(S3Storage::deleteAllVersions('a.pdf'));
+        $this->assertSame(
+            "[AWS S3] deleteAllVersions(): 1 version(s) of 'a.pdf' in bucket '" . self::TEST_BUCKET . "' could NOT be deleted (1 were); first failure: version 'v1' — AccessDenied: Object is WORM protected",
+            S3Storage::getLastError()
+        );
+    }
+
+    public function testDeleteAllVersionsNeverReturnsTrueOnAListingItCannotContinue(): void
+    {
+        $this->installMockS3([
+            new Result(['Versions' => [['Key' => 'a.pdf', 'VersionId' => 'v2']], 'IsTruncated' => true]),
+            new Result([]),
+            new Result(['Versions' => [['Key' => 'a.pdf', 'VersionId' => 'v2']], 'IsTruncated' => true, 'NextKeyMarker' => 'a.pdf', 'NextVersionIdMarker' => 'v2']),
+            new Result([]),
+            new Result(['Versions' => [], 'IsTruncated' => true, 'NextKeyMarker' => 'a.pdf', 'NextVersionIdMarker' => 'v2']),
+        ]);
+
+        $this->assertFalse(S3Storage::deleteAllVersions('a.pdf'), 'truncated without a NextKeyMarker');
+        $this->assertStringContainsString('truncated but carries no NextKeyMarker', (string) S3Storage::getLastError());
+
+        $this->assertFalse(S3Storage::deleteAllVersions('a.pdf'), 'a marker that does not move would loop for ever');
+        $this->assertStringContainsString('truncated but cannot be continued', (string) S3Storage::getLastError());
+    }
+
+    public function testDeleteAllVersionsRefusesAnEmptyKeyAndReportsFailures(): void
+    {
+        $this->installMockS3([self::awsFailure(501, 'NotImplemented')]);
+
+        $this->assertFalse(S3Storage::deleteAllVersions(''));
+        $this->assertSame([], $this->awsCommands, 'an empty prefix would list the whole bucket');
+
+        $this->assertFalse(S3Storage::deleteAllVersions('a.pdf'));
+        $this->assertSame("[AWS S3] deleteAllVersions(): Error deleting the versions of 'a.pdf' from bucket '" . self::TEST_BUCKET . "': NotImplemented", S3Storage::getLastError());
+
+        S3Storage::setNoOperation(true);
+        $this->assertTrue(S3Storage::deleteAllVersions('a.pdf'));
+    }
+
+    // =====================================================================
+    // download()'s byte limit with a handler that bypasses the sink (MockHandler). The HTTP-level
+    // behaviour (Content-Length, a body cut short) is in S3StorageConnectionTest.
+    // =====================================================================
+
+    public function testANegativeByteLimitIsRefusedBeforeAnyRequest(): void
+    {
+        $this->installMockS3([]);
+
+        $this->assertFalse(S3Storage::download('a/b.txt', 'TEXT', '', -1));
+        $this->assertSame('[AWS S3] download(): The byte limit must be 0 or more (null for none), got -1.', S3Storage::getLastError());
+        $this->assertSame([], $this->awsCommands);
+    }
+
+    public function testTheLimitHoldsEvenWhenTheHandlerIgnoresTheSink(): void
+    {
+        $body = static fn (): Result => new Result(['Body' => \GuzzleHttp\Psr7\Utils::streamFor('0123456789'), 'ContentType' => 'text/plain']);
+        $this->installMockS3([$body(), $body(), $body(), $body(), $body()]);
+
+        $this->assertSame('0123456789', S3Storage::download('a/b.txt', 'TEXT', '', 10));
+        $this->assertFalse(S3Storage::download('a/b.txt', 'TEXT', '', 9));
+        $this->assertStringContainsString('larger than the limit of 9 bytes', (string) S3Storage::getLastError());
+        $this->assertFalse(S3Storage::download('a/b.txt', 'STREAM', '', 9));
+
+        $destination = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 's3storage_test_' . bin2hex(random_bytes(8)) . '.txt';
+        $this->tempFiles[] = $destination;
+        file_put_contents($destination, 'old');
+        $this->assertFalse(S3Storage::download('a/b.txt', 'SAVE:[' . $destination . ']', '', 9));
+        $this->assertSame('old', file_get_contents($destination));
+        $this->assertSame([], glob($destination . '.*.part') ?: [], 'no temporary file is left');
+
+        $this->assertTrue(S3Storage::download('a/b.txt', 'SAVE:[' . $destination . ']', '', 10));
+        $this->assertSame('0123456789', file_get_contents($destination));
+    }
+
+    public function testAByteLimitChangesNothingInNoOpMode(): void
+    {
+        S3Storage::setNoOperation(true);
+
+        $this->assertSame('', S3Storage::download('a/b.txt', 'TEXT', '', 0));
+        $this->assertTrue(S3Storage::download('a/b.txt', 'SAVE:/tmp/b.txt', '', 0));
+    }
+
+    // =====================================================================
+    // getLastError() of a failure with no service answer
+    // =====================================================================
+
+    /**
+     * A refused connection, a pinned host without a pin, an unfollowed redirect: the SDK has no
+     * service message for them (getAwsErrorMessage() is null), and the detail used to be EMPTY.
+     */
+    public function testAFailureWithoutAServiceMessageStillSaysWhatHappened(): void
+    {
+        $this->installMockS3([
+            static fn ($cmd, $req) => new S3Exception(
+                'Error executing "HeadObject"; AWS HTTP error: cURL error 7',
+                $cmd,
+                ['connection_error' => true],
+                new \RuntimeException("cURL error 7: Failed to connect to\n127.0.0.1 port 9")
+            ),
+        ]);
+
+        $this->assertFalse(S3Storage::find('a/b.txt'));
+        $this->assertSame(
+            "[AWS S3] find(): Error fetching object 'a/b.txt' from bucket '" . self::TEST_BUCKET . "': cURL error 7: Failed to connect to 127.0.0.1 port 9",
+            S3Storage::getLastError()
+        );
+    }
 }

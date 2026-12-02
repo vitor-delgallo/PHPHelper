@@ -489,6 +489,12 @@ Streaming AES-256-GCM in the **v3** format — the only file format: `encryptFil
 `encryptFileV1`/`encryptFileV2`) are refused with an "only file format v3 is supported" error;
 decrypt them with the library version that wrote them and encrypt them again with this one.
 
+**Format v3 stays readable in every later version** of this library: the format is never changed
+in place, so a v3 file encrypted today needs no re-encryption after an upgrade. A regression test
+(`tests/SecurityFileFormatV3GoldenTest.php`) decrypts golden v3 files committed with the library
+(`tests/fixtures/file-v3-golden*.enc`, written once by 3.0) to their known content; a change that
+broke them would fail it even though it still round-trips against itself.
+
 ```
 header:      "aes-256-gcm", "v3", key id, salt, file id (16 random bytes, hex)
 data block i: ciphertext_i || tag_i            ← no IV stored
@@ -692,6 +698,30 @@ Argon2id via `password_hash`/`password_verify`. Never use the encryption helpers
   before sending anything. `setMetadata` is a copy-to-self conditional on the ETag it read, carrying
   over the system headers that `MetadataDirective=REPLACE` would otherwise reset; metadata values
   must be printable ASCII, keys header tokens, 2 KB in all.
+- **S3 connection** — `S3Storage::setFollowRedirects(false)` makes the S3 client follow no redirect
+  (Guzzle, under the AWS SDK, follows up to 5 by default), and turns a 3xx answer (304 aside) into
+  an error: the SDK would otherwise read an unfollowed redirect as an empty success, so an upload
+  answered with a 307 would have reported the object stored. `S3Storage::setPinnedAddresses()`
+  takes the `curlResolve` entries of `HTTP::resolvePublicUrl()` and pins every request to them:
+  a request whose `host:port` has no entry is refused before connecting (a literal-address host
+  needs none), the connection is made by cURL only (Guzzle's PHP-stream handler, which it would use
+  for streamed downloads or without ext-curl, cannot pin — and without ext-curl every call fails),
+  with no proxy (not even the environment's) and no redirect. TLS verification is unchanged, and
+  checks the certificate against the host name.
+- **S3 downloads and versions** — `S3Storage::download(..., $maxBytes)` refuses an object over the
+  limit: before its body when the response declares a larger `Content-Length`, otherwise at the
+  first byte past the limit, which a sink refuses (cURL aborts the transfer), so no more than the
+  limit is ever written to `php://temp` or to SAVE's temporary file, and nothing over the limit is
+  returned or kept. Such a refusal is not retried. `DOWNLOAD_STREAM` relays as it receives, so an
+  object without a declared size is cut mid-relay (the client gets a truncated download).
+  `S3Storage::deleteAllVersions()` removes every version and delete marker of one key, matched
+  byte for byte among the prefix listing — never another key that starts with it.
+- **S3 large uploads** — `S3Storage::upload()` sends a file above `getMultipartThreshold()` (5 GiB,
+  PutObject's limit, by default) as a multipart upload: every part carries the SHA-256 of its own
+  bytes, which S3 verifies, so the object's checksum is composite (`…-<parts>`), not the SHA-256 of
+  the file; a whole-file checksum value in `$options` is refused for it. `$overwrite = false` puts
+  `If-None-Match: *` on the completion (the parts are sent before S3 can refuse), and any failure
+  aborts the upload so no part is left stored.
 - **XML** — `Parser::xmlToArray` parses **content only** (files go through `xmlFileToArray`),
   blocks external entities with `LIBXML_NONET`, and restores the previous entity loader afterwards.
   `Parser::arrayToXml` serializes only public object state, validates the root name, and writes a
@@ -748,5 +778,10 @@ Argon2id via `password_hash`/`password_verify`. Never use the encryption helpers
   expiry short, and check the object afterwards (`find()`): the size cannot be bound into the URL.
   For multipart uploads, fix the Content-Type at `createMultipartUpload` and give the bucket a
   lifecycle rule that aborts incomplete uploads. Bucket CORS must allow the PUT and the returned
-  headers, and expose `ETag` for multipart parts.
+  headers, and expose `ETag` for multipart parts. On an S3-compatible service, verify once against
+  a throwaway bucket that a no-overwrite `upload()` of a file above the multipart threshold is
+  refused when the key exists: one that ignored `If-None-Match` on `CompleteMultipartUpload` would
+  overwrite. An S3 endpoint that comes from outside (a tenant's own bucket) is an SSRF target like
+  any URL: vet it with `HTTP::resolvePublicUrl` and pin it with `S3Storage::setPinnedAddresses`, and
+  bound what you download from it (`$maxBytes`).
 - **Seeds** — `System::makeSeed` produces a seed for `mt_rand`-style generators, not a secret.

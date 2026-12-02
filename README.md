@@ -20,7 +20,7 @@ container, no configuration file.
   formatting, pt-BR date texts, Windows-1252 CSV files.
 - 🧩 **Pay for what you use** — PHPMailer, PhpSpreadsheet, the AWS SDK and aes-bridge are only
   needed by the class that uses them.
-- 🧪 **Tested** — about 3,600 PHPUnit tests, run on Windows and Linux.
+- 🧪 **Tested** — about 3,700 PHPUnit tests, run on Windows and Linux.
 
 ---
 
@@ -38,7 +38,7 @@ container, no configuration file.
 | `Number` | Rounding (round/floor/ceil), random decimals, parity |
 | `Parser` | Conversions: array ↔ XML/object, JSON extraction, canonical JSON (RFC 8785), base64/base64url, base32 (RFC 4648), hex/binary, booleans, text lines |
 | `RateLimiter` | Hits per bucket in fixed windows, in keyed files (no database) or in Redis for several servers (`RedisRateLimitStore`, atomic Lua); IPv6 counted by /64, networks by /24 and /48 |
-| `S3Storage` | Upload, download, copy, move, delete, list and find objects on Amazon S3 or an S3-compatible endpoint (Cloudflare R2, MinIO …); presigned GET/PUT URLs (the PUT can bind its Content-Type), multipart uploads whose parts the client sends, user metadata |
+| `S3Storage` | Upload (multipart above 5 GiB), download (optionally bounded by a byte limit), copy, move, delete (or delete every version of a key), list and find objects on Amazon S3 or an S3-compatible endpoint (Cloudflare R2, MinIO …); presigned GET/PUT URLs (the PUT can bind its Content-Type), multipart uploads whose parts the client sends, user metadata; a hardened connection — no redirect followed, pinned to vetted addresses |
 | `Security` | Field, file and string encryption, key generation and rotation, subkeys, blind-index hashes, signed form tokens, signed expiring tokens (verifiable in JavaScript), session-bound CSRF tokens, opaque API tokens with a checksum, numeric and recovery codes, TOTP (RFC 6238), webhook signatures (Standard Webhooks), PKCE (RFC 7636), passwords (Argon2id, tunable costs, rehash check), XSS sanitizing, input filtering |
 | `Spreadsheet` | Reads `.xlsx` / `.xls` / `.ods` / `.csv` / `.html` into arrays |
 | `SQL` | Literal escaping and batched MySQL `INSERT … ON DUPLICATE KEY UPDATE` builder |
@@ -160,7 +160,32 @@ Security::xssCleanRecursive(['bio' => '<b>hi</b><img src=x onerror=alert(1)>']);
 A plain 32-byte string works wherever a `Keyring` does. Read **[`SECURITY.md`](SECURITY.md)** before
 relying on these: it documents the exact cryptographic contract, key rotation, how to protect a
 value against replay with `dbContext(..., $version)`, the file format limits and what remains the
-caller's responsibility.
+caller's responsibility. The file format (v3) stays readable in every later version.
+
+### S3
+
+```php
+use VD\PHPHelper\{HTTP, S3Storage};
+
+S3Storage::setKey($accessKeyId);
+S3Storage::setSecret($secretAccessKey);
+S3Storage::setBucket('my-bucket');
+
+// An endpoint you do not fully trust: vet it once, then pin the connection to the vetted
+// addresses (no second DNS answer, no proxy, no redirect followed)
+$target = HTTP::resolvePublicUrl('https://s3.example.com', ['ports' => [443]]);
+S3Storage::setEndpoint($target['url']);
+S3Storage::setPinnedAddresses($target['curlResolve']);
+// or, without pinning, just never follow a redirect:
+S3Storage::setFollowRedirects(false);
+
+S3Storage::upload('files/3f2c….enc', '/data/report.pdf.enc', false); // > 5 GiB goes multipart
+S3Storage::download('files/3f2c….enc', 'SAVE:[/tmp/report.pdf.enc]', '', 50 * 1048576); // refuses > 50 MiB
+S3Storage::deleteAllVersions('files/3f2c….enc');                    // every version, exact key only
+```
+
+Every method returns `false` on failure (an upload refused because the key exists under
+`$overwrite = false` returns `true`), and `S3Storage::getLastError()` says why.
 
 ---
 
@@ -177,6 +202,9 @@ setters and `File::setDownloadBlockSize()` accept `null` to restore their defaul
 | `DateTime::setDefaultTimezone()` / `setDefaultFormat()` | PHP's default timezone / `Y-m-d` |
 | `File::setDefaultMode()` / `setDownloadBlockSize()` | `0755` / 3 MiB |
 | `S3Storage::setKey()`, `setSecret()`, `setRegion()`, `setBucket()`, `setEndpoint()` … (`reset()` clears them) | — |
+| `S3Storage::setFollowRedirects()` — `false`: the S3 client follows no HTTP redirect, and a 3xx answer (304 aside) is an error | `true` (the AWS SDK's own: up to 5 redirects) |
+| `S3Storage::setPinnedAddresses()` — `CURLOPT_RESOLVE` entries (`HTTP::resolvePublicUrl()`'s `curlResolve`): every request goes to a pinned address of its host (a host with none is refused before connecting), through cURL only, with no proxy and no redirect; `null` unpins | `null` (not pinned) |
+| `S3Storage::setMultipartThreshold()` — size above which `upload()` sends a local file as a multipart upload (8 MiB parts, a SHA-256 checksum per part, aborted on failure); 5 MiB to 5 GiB, `null` for the default | 5 GiB (the PutObject limit) |
 | `S3Storage::setCopyChecksumAlgorithm()` — checksum algorithm `copy()`/`move()`/`rename()` ask CopyObject for: one S3 defines (`CRC32`, `CRC32C`, `SHA1`, `SHA256`, `CRC64NVME`, `SHA512`, `MD5`, `XXHASH64`, `XXHASH3`, `XXHASH128`, any case), or `null` for none (for an S3-compatible service that does not support it); any other value returns `false`. A per-call `$options['ChecksumAlgorithm']` follows the same list | `'auto'`: SHA-256, none when the endpoint the S3 client sends to has a host ending in `.r2.cloudflarestorage.com` (Cloudflare R2's S3 API, which does not support it on CopyObject). That endpoint is the `setEndpoint()` value, else the one the AWS SDK configures by itself from `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL` or `endpoint_url` in the shared AWS config. A proxy or custom domain in front of R2 is not detected |
 
 **Cloudflare R2 and `$overwrite = false`.** On an R2 S3 API endpoint (detected as above), `copy()`, `move()`
@@ -206,7 +234,10 @@ vendor/bin/phpunit tests/SecurityFileEncryptionTest.php
 - The dev dependencies need `ext-zip` enabled (`composer install` checks it). Running the suite also
   needs `ext-openssl`, `ext-dom`/`ext-simplexml`/`ext-libxml`, `ext-curl` and `pdo_sqlite`.
 - No test touches the network: HTTP and Mailer run against loopback servers, S3 runs on the AWS
-  SDK's `MockHandler`, DNS lookups and the Pwned Passwords lookup are injected.
+  SDK's `MockHandler` (and its connection features — redirects, pinned addresses, download limits
+  — against a loopback server), DNS lookups and the Pwned Passwords lookup are injected.
+- `tests/SecurityFileFormatV3GoldenTest.php` decrypts the golden v3 files of `tests/fixtures/`:
+  never regenerate them — a failure there means a change broke files already encrypted.
 - `tests/RedisRateLimitStoreTest.php` runs the Redis store's Lua scripts against a live Redis only
   when `REDIS_URL` is set (`redis://[:password@]host[:port][/db]`, e.g. `redis://127.0.0.1:6379/15`);
   it uses phpredis when `ext-redis` is loaded and a small built-in RESP client otherwise, and

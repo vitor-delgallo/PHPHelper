@@ -1,0 +1,2 @@
+# Test fixtures are compared byte for byte (golden files): no line-ending conversion.
+/tests/fixtures/** binary

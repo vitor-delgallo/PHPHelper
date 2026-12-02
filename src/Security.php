@@ -1438,6 +1438,11 @@ class Security {
      * Replaces encryptFileV2(), which was removed along with the v2 format it wrote: v3 is the only
      * file format this library writes or reads.
      *
+     * FORMAT v3 STAYS READABLE: decryptFile() of every later version of this library reads a v3
+     * file written by this or any earlier v3 version; the format below is never changed in place.
+     * A regression test decrypts golden v3 files committed with the library
+     * (tests/fixtures/file-v3-golden*.enc) to their known content.
+     *
      * FORMAT v3 (stable). A sequence of length-encoded blocks, "{decimal length}-{base64}":
      *   header:   "aes-256-gcm", "v3", key id (keyId() of the key used), salt, file id (32 hex
      *             chars of CSPRNG output)
@@ -1605,6 +1610,11 @@ class Security {
      * Decrypts a file produced by encryptFile (format v3), verifying the GCM tag of every block.
      * Replaces decryptFileV2(), which was removed along with encryptFileV2(). Files in the earlier
      * v1/v2 formats are REFUSED (unsupported version) — v3 is the only format read.
+     *
+     * FORMAT v3 STAYS READABLE: this method, in this and every later version of the library, reads
+     * a v3 file written by any v3 version of encryptFile() — files at rest never need re-encrypting
+     * after an upgrade. A regression test decrypts golden v3 files committed with the library
+     * (tests/fixtures/file-v3-golden*.enc) to their known content.
      *
      * FAILS LOUD — this function NEVER returns false. Every failure mode (unreadable source,
      * unresolvable destination, a key the keyring does not hold, wrong key, tampered/reordered/
