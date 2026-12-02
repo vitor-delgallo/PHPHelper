@@ -38,8 +38,8 @@ use Aws\Exception\AwsException;
  *   pinned to addresses the caller vetted (setPinnedAddresses()).
  * - Time bounds on every request (setTimeouts(), opt-in), and listings that cannot loop for ever
  *   (setMaxListPages(), and a check that every page moves forward).
- * - Not supported: S3 Express One Zone directory buckets (names ending in "--x-s3" / "--xa-s3"
- *   are refused; see validateBucketName()).
+ * - Not supported: S3 Express One Zone directory buckets and S3 on Outposts access point aliases
+ *   (names ending in "--x-s3", "--xa-s3" or "--op-s3" are refused; see validateBucketName()).
  * - Read and replace an object's user metadata.
  * - Register and query the last error message.
  *
@@ -167,12 +167,16 @@ class S3Storage
     private const DEFAULT_MAX_LIST_PAGES = 100000;
 
     /**
-     * Bucket-name suffixes the SDK routes to S3 Express One Zone (directory buckets, and their
-     * access points), refused by validateBucketName(): see there.
+     * Bucket-name suffixes the SDK's endpoint rules send somewhere other than the bucket of the
+     * configured endpoint, refused by validateBucketName() (see there), with what they name.
      *
-     * @var string[]
+     * @var array<string, string>
      */
-    private const S3_EXPRESS_SUFFIXES = ['--x-s3', '--xa-s3'];
+    private const UNSUPPORTED_BUCKET_SUFFIXES = [
+        '--x-s3'  => 'an S3 Express One Zone directory bucket; directory buckets are not supported',
+        '--xa-s3' => 'an access point of an S3 Express One Zone directory bucket; directory buckets are not supported',
+        '--op-s3' => 'an S3 on Outposts access point alias, which the SDK sends to an Outposts host of its own; Outposts are not supported',
+    ];
 
     /** S3's limit on user metadata: the bytes of every key and value together. */
     private const USER_METADATA_MAX_BYTES = 2048;
@@ -708,8 +712,9 @@ class S3Storage
      *   php://temp, which spills to disk; bound it with $maxBytes).
      * - what a request carries in its own '@http' options (an $options['@http'] of upload(),
      *   copy() …) cannot loosen this: its 'curl' options are DISCARDED (only the pinned
-     *   CURLOPT_RESOLVE and setTimeouts()' low-speed limit are set), and so is a 'handler', which
-     *   would replace the whole cURL stack; the timeouts of setTimeouts() win over its own.
+     *   CURLOPT_RESOLVE and setTimeouts()' low-speed limit are set), and so are a 'handler', which
+     *   would replace the whole cURL stack, and a 'verify' (TLS verification stays on); the
+     *   timeouts of setTimeouts() win over its own.
      * - no proxy is used, not even one named by the environment (http_proxy, https_proxy …): a
      *   proxy would resolve the host itself.
      * - no redirect is followed and a 3xx answer is an error, as with setFollowRedirects(false).
@@ -838,10 +843,9 @@ class S3Storage
      *   rejection (the SDK would otherwise read it as an empty, successful Result);
      * - the setTimeouts() bounds are forced over the request's own;
      * - when pinned: a request whose host:port is not pinned is rejected before connecting — a
-     *   literal address only passes when it is the setEndpoint() host:port; the request's 'curl'
-     *   options are REPLACED by the pinned CURLOPT_RESOLVE entries (plus the low-speed limit), and
-     *   its 'handler' is dropped (Guzzle would send through it instead of this stack); the proxy
-     *   is disabled ('' also overrides the environment's); and the transport is cURL only (the
+     *   literal address only passes when it is the setEndpoint() host:port; then
+     *   pinnedRequestOptions() leaves only what pins the request (its 'curl' options replaced,
+     *   its 'handler' and 'verify' dropped, no proxy); and the transport is cURL only (the
      *   multi handler, with the single-request handler for synchronous calls): no PHP-stream
      *   handler, which would resolve the host through DNS.
      *
@@ -917,10 +921,7 @@ class S3Storage
                     return $reject("Refused: the connection is pinned (setPinnedAddresses()) and '{$shown}:{$port}' has no pinned address; nothing was sent.");
                 }
 
-                // Only what pins the connection: nothing the request carried may loosen it.
-                $options['curl'] = [CURLOPT_RESOLVE => $pins] + $lowSpeedCurl;
-                unset($options['handler']);
-                $options['proxy'] = '';
+                $options = self::pinnedRequestOptions($options, $pins, $lowSpeedCurl);
             } elseif ($lowSpeedCurl !== []) {
                 $options['curl'] = $lowSpeedCurl + ($options['curl'] ?? []);
             }
@@ -937,6 +938,32 @@ class S3Storage
                 }
             );
         };
+    }
+
+    /**
+     * The Guzzle options of one request on a pinned connection: only what pins it, whatever the
+     * request carried in its own '@http' options.
+     *
+     * - 'curl' is REPLACED by the pinned CURLOPT_RESOLVE entries plus the setTimeouts() low-speed
+     *   limit: no CURLOPT_CONNECT_TO, CURLOPT_RESOLVE or other option of the request survives.
+     * - 'handler' is dropped: Guzzle would send through it instead of the cURL-only stack.
+     * - 'verify' is dropped, so the client's default applies (TLS peer and host verification on):
+     *   a request cannot turn it off.
+     * - 'proxy' is '' (no proxy, not even the environment's).
+     *
+     * @param array      $options      The request's options (its '@http', defaults merged).
+     * @param list<string> $pins       The pinned CURLOPT_RESOLVE entries.
+     * @param array      $lowSpeedCurl The low-speed cURL options of setTimeouts() ([] for none).
+     *
+     * @return array The options to send with.
+     */
+    private static function pinnedRequestOptions(array $options, array $pins, array $lowSpeedCurl): array
+    {
+        $options['curl'] = [CURLOPT_RESOLVE => $pins] + $lowSpeedCurl;
+        unset($options['handler'], $options['verify']);
+        $options['proxy'] = '';
+
+        return $options;
     }
 
     /**
@@ -1000,10 +1027,14 @@ class S3Storage
      * request that timed out (3 attempts in its default mode), so the worst case is about three
      * times the bound plus the back-off between attempts.
      *
-     * Through Guzzle's PHP-stream handler — download()'s "DOWNLOAD_STREAM" mode when the connection
-     * is not pinned, and every request without ext-curl — the total and low-speed bounds also
-     * limit each read (no read waits longer than the smaller of the two), and the DOWNLOAD_STREAM
-     * relay itself stops once the total time is over or the rate falls below the low-speed bound.
+     * With any bound set, download()'s "DOWNLOAD_STREAM" mode goes through cURL like every other
+     * request, so the bounds cover all of it — and so the object is received whole (into
+     * php://temp, which spills to disk) before it is relayed, as on a pinned connection. Guzzle's
+     * PHP-stream handler, which streams, can only bound each read: a server dripping its headers
+     * byte by byte would hold it however low the bounds. WITHOUT ext-curl every request goes
+     * through that handler, and that limit stays: the total and low-speed bounds then only limit
+     * each read (no read waits longer than the smaller of the two), and the DOWNLOAD_STREAM relay
+     * stops once the total time is over or the rate falls below the low-speed bound.
      *
      * Discards any cached S3 client: the options are baked in at construction.
      *
@@ -1493,9 +1524,10 @@ class S3Storage
      * - Only lowercase letters, numbers, dot (.) and hyphen (-).
      * - Must begin and end with a letter or number, and must not contain "..".
      * - Must not be in IPv4 format (e.g. 192.168.0.1).
-     * - Must not end in "--x-s3" or "--xa-s3": S3 Express One Zone directory buckets (and their
-     *   access points) are not supported (see validateBucketName()). Every method holds a
-     *   per-call $bucket to the same rules.
+     * - Must not end in "--x-s3" or "--xa-s3" (S3 Express One Zone directory buckets and their
+     *   access points) or "--op-s3" (S3 on Outposts access point aliases): not supported, the SDK
+     *   would leave the configured endpoint for them (see validateBucketName()). Every method
+     *   holds a per-call $bucket to the same rules.
      *
      * @param string|null $bucket Bucket name to be configured as default.
      *
@@ -1575,11 +1607,12 @@ class S3Storage
         // S3 Express One Zone (directory buckets and their access points): the SDK switches the
         // request to S3 Express signing for these names, whose session credentials it fetches
         // through a client of its own — with no endpoint, pin or timeout of this class, the
-        // host's own AWS credentials, the environment's proxies and redirects followed. Not
-        // supported here; clientConfig() turns that session auth off as well.
-        foreach (self::S3_EXPRESS_SUFFIXES as $suffix) {
+        // host's own AWS credentials, the environment's proxies and redirects followed;
+        // clientConfig() turns that session auth off as well. S3 on Outposts access point aliases:
+        // the endpoint rules send them to "<bucket>.ec2.<endpoint host>", not to the endpoint.
+        foreach (self::UNSUPPORTED_BUCKET_SUFFIXES as $suffix => $names) {
             if (str_ends_with($bucket, $suffix)) {
-                return "The bucket name '{$shown}' ends in '{$suffix}', which names an S3 Express One Zone directory bucket (or one of its access points); directory buckets are not supported.";
+                return "The bucket name '{$shown}' ends in '{$suffix}', which names {$names}.";
             }
         }
 
@@ -2846,7 +2879,8 @@ class S3Storage
      *   64, default 8 when omitted; "DOWNLOAD_STREAM:16" and "DOWNLOAD_STREAM:[16]" both work.
      *   Anything else ("0", "-5", "1.5", "99999") is rejected: a
      *   huge chunk makes fread() allocate the whole chunk up front and exhaust memory, and the
-     *   old parser read "1.5" as 15 and "0" as the default.
+     *   old parser read "1.5" as 15 and "0" as the default. On a pinned connection, and with any
+     *   setTimeouts() bound, the object is received whole before it is relayed (see there).
      * - If $mode begins with "SAVE:/path/to/file": saves the requested file locally. The
      *   destination extension is REQUIRED to match the key's (see Notes). The path may be
      *   wrapped in square brackets — "SAVE:[/path/to/file]" — and MUST be when it contains
@@ -2982,8 +3016,13 @@ class S3Storage
                 return self::saveObjectAs($client, $args, $saveAs, $maxBytes);
             }
 
-            // Relay as it arrives instead of buffering the whole object first.
-            if ($realMode === 'DOWNLOAD_STREAM') {
+            // Relay as it arrives instead of buffering the whole object first — unless a time bound
+            // is set: Guzzle streams through its PHP-stream handler, which bounds each read but not
+            // the response as a whole (a server that drips its headers holds it for ever), so with
+            // a bound the request goes through cURL, which bounds all of it, and the object is
+            // received before it is relayed.
+            $timeBound = self::$connectTimeout !== null || self::$totalTimeout !== null || self::$lowSpeed !== null;
+            if ($realMode === 'DOWNLOAD_STREAM' && !($timeBound && extension_loaded('curl'))) {
                 $args['@http'] = ['stream' => true];
             }
 

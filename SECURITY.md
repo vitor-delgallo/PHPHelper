@@ -709,20 +709,26 @@ Argon2id via `password_hash`/`password_verify`. Never use the encryption helpers
   downloads or without ext-curl, cannot pin — and without ext-curl every call fails), with no
   proxy (not even the environment's) and no redirect. A request's own `@http` options cannot
   loosen it: their `curl` options are discarded (only the pinned `CURLOPT_RESOLVE` and the
-  low-speed limit are set) and so is a `handler`, which would replace the whole cURL stack. TLS
-  verification is unchanged, and checks the certificate against the host name.
+  low-speed limit are set), and so are a `handler`, which would replace the whole cURL stack, and a
+  `verify`, so TLS verification cannot be turned off for one request. TLS verification checks the
+  certificate against the host name.
 - **S3 Express One Zone is refused.** For a bucket name ending in `--x-s3` (directory buckets) or
   `--xa-s3` (their access points) the AWS SDK switches to S3 Express signing, whose session
   credentials it fetches through a second client of its own — with no endpoint, pin or timeout of
   `S3Storage`, the host's own AWS credentials (the instance-metadata service included), the
   environment's proxies and redirects followed — even while presigning. `S3Storage` refuses those
   names everywhere, before any request, and builds its client with
-  `disable_express_session_auth`, so that second client cannot exist.
+  `disable_express_session_auth`, so that second client cannot exist. Bucket names ending in
+  `--op-s3` (S3 on Outposts access point aliases, which the SDK sends to an Outposts host of its
+  own) are refused the same way.
 - **S3 time and listing bounds** — `S3Storage::setTimeouts($connect, $total, $lowSpeed)` bounds
   every request (opt-in: by default cURL waits 300 s to connect and has no total bound, so a
   stalling endpoint holds the worker). The bounds are per request — the SDK retries a timed-out one,
   three attempts in its default mode — and are forced over a request's own options on a pinned
-  connection; the `DOWNLOAD_STREAM` relay keeps them while it reads. Every listing loop (`list()`,
+  or no-redirect connection. With any bound set, `DOWNLOAD_STREAM` goes through cURL too (the object
+  is received before it is relayed): Guzzle's PHP-stream handler, which it streams through
+  otherwise, bounds each read but not the response, so a server dripping its headers would hold
+  it. Without ext-curl every request goes through that handler, and that limit remains. Every listing loop (`list()`,
   `delete($recursive)`, `deleteAllVersions()`) fails closed when the service stops moving forward
   — a marker it already followed, a key outside the prefix or not after the previous one (checked
   before `delete()` acts on the page) — and after `setMaxListPages()` pages (100,000 by default);

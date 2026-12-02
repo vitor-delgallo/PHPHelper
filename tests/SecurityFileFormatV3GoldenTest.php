@@ -144,11 +144,53 @@ final class SecurityFileFormatV3GoldenTest extends TestCase
         $this->assertSame('', file_get_contents($out));
     }
 
-    /** The content check above is meaningful: the same file under another key is refused. */
+    /** The content check above is meaningful: the same file under another key is refused, by its key id. */
     public function testTheGoldenFileIsRefusedUnderAnotherKey(): void
     {
-        $this->expectException(\Exception::class);
+        $destination = $this->dir . DIRECTORY_SEPARATOR . 'wrong.out';
+        try {
+            Security::decryptFile(self::fixture('file-v3-golden.enc'), str_repeat('n', 32), $destination);
+            $this->fail('another key must be refused');
+        } catch (\Exception $e) {
+            $this->assertStringContainsString('No key with id ' . self::GOLDEN_KEY_ID . ' in the keyring', $e->getMessage());
+        }
+        $this->assertFileDoesNotExist($destination);
+    }
 
-        Security::decryptFile(self::fixture('file-v3-golden.enc'), str_repeat('n', 32), $this->dir . DIRECTORY_SEPARATOR . 'wrong.out');
+    /**
+     * And under its own key, a copy with ONE base64 character of a data block changed (same
+     * length, still canonical base64) is refused: what decrypts is authenticated, not merely parsed.
+     */
+    public function testATamperedCopyOfTheGoldenFileIsRefusedUnderItsKey(): void
+    {
+        $raw = (string) file_get_contents(self::fixture('file-v3-golden.enc'));
+
+        // Skip the 5 header blocks ("{len}-{base64}" each) to the base64 of data block 0.
+        $at = 0;
+        for ($block = 0; $block < 5; $block++) {
+            $dash = strpos($raw, '-', $at);
+            $at = $dash + 1 + (int) substr($raw, $at, $dash - $at);
+        }
+        $dash = strpos($raw, '-', $at);
+        $length = (int) substr($raw, $at, $dash - $at);
+        $this->assertSame(108, $length, 'premise: block 0 is 80 bytes (64 + tag), 108 base64 characters, no padding');
+        $position = $dash + 1 + 50;
+        $tampered = $raw;
+        $tampered[$position] = $raw[$position] === 'A' ? 'B' : 'A';
+        $this->assertSame(strlen($raw), strlen($tampered));
+        $this->assertNotFalse(base64_decode(substr($tampered, $dash + 1, $length), true), 'premise: still valid base64');
+
+        $source = $this->dir . DIRECTORY_SEPARATOR . 'tampered.enc';
+        $destination = $this->dir . DIRECTORY_SEPARATOR . 'tampered.out';
+        file_put_contents($source, $tampered);
+
+        try {
+            Security::decryptFile($source, self::GOLDEN_KEY, $destination);
+            $this->fail('a tampered block must be refused');
+        } catch (\Exception $e) {
+            $this->assertStringContainsString('block 0', $e->getMessage());
+        }
+        $this->assertFileDoesNotExist($destination);
+        $this->assertSame(['tampered.enc'], array_values(array_diff(scandir($this->dir) ?: [], ['.', '..'])), 'no staging file is left');
     }
 }

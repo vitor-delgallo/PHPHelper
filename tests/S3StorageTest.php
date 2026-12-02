@@ -161,7 +161,46 @@ final class S3StorageTest extends TestCase
      */
     private function installMockS3(array $responses, bool $withDefaultBucket = true): void
     {
+        $mock = $this->recordingMock($responses);
+
+        $config = [
+            'region' => S3Storage::getRegion(),
+            'version' => 'latest',
+            'credentials' => ['key' => self::TEST_ID, 'secret' => self::TEST_TOKEN],
+            'handler' => $mock,
+            // The SDK retries 5xx by default, which would silently drain the mock queue and
+            // turn a simulated AWS failure into a confusing "Mock queue is empty" error.
+            'retries' => 0,
+            'use_path_style_endpoint' => S3Storage::getUsePathStyleEndpoint(),
+            // As clientConfig() builds the class client: without it, an S3 Express bucket name would
+            // make the SDK build a client of its own and call CreateSession with the developer's
+            // real AWS credentials, and no queued response would ever see it.
+            'disable_express_session_auth' => true,
+        ];
+        if (S3Storage::getEndpoint() !== null) {
+            $config['endpoint'] = S3Storage::getEndpoint();
+        }
+        $client = new S3Client($config);
+
+        if ($withDefaultBucket) {
+            S3Storage::setBucket(self::TEST_BUCKET);
+        }
+        (new \ReflectionProperty(S3Storage::class, 'client'))->setValue(null, $client);
+    }
+
+    /**
+     * The SDK's MockHandler answering $responses in order, each command recorded (awsCommands,
+     * awsParams, awsRequests) — then ONE recording sentinel that answers with an error.
+     *
+     * Without the sentinel, a request beyond the queue made the MockHandler throw "Mock queue is
+     * empty" before anything was recorded, which the subject turns into a plain false: an
+     * assertion such as "awsCommands === [] (refused before any request)" could not fail. Now
+     * every request is recorded, the unexpected one included.
+     */
+    private function recordingMock(array $responses): MockHandler
+    {
         $mock = new MockHandler();
+        $responses[] = static fn ($cmd, $req) => new S3Exception('Unexpected request: the test queued no response for ' . $cmd->getName() . '.', $cmd);
 
         foreach ($responses as $response) {
             $mock->append(function ($cmd, $req) use ($response) {
@@ -173,25 +212,7 @@ final class S3StorageTest extends TestCase
             });
         }
 
-        $config = [
-            'region' => S3Storage::getRegion(),
-            'version' => 'latest',
-            'credentials' => ['key' => self::TEST_ID, 'secret' => self::TEST_TOKEN],
-            'handler' => $mock,
-            // The SDK retries 5xx by default, which would silently drain the mock queue and
-            // turn a simulated AWS failure into a confusing "Mock queue is empty" error.
-            'retries' => 0,
-            'use_path_style_endpoint' => S3Storage::getUsePathStyleEndpoint(),
-        ];
-        if (S3Storage::getEndpoint() !== null) {
-            $config['endpoint'] = S3Storage::getEndpoint();
-        }
-        $client = new S3Client($config);
-
-        if ($withDefaultBucket) {
-            S3Storage::setBucket(self::TEST_BUCKET);
-        }
-        (new \ReflectionProperty(S3Storage::class, 'client'))->setValue(null, $client);
+        return $mock;
     }
 
     /** Builds an AWS failure carrying a specific HTTP status (the SDK reads it back via getStatusCode()). */
@@ -239,17 +260,7 @@ final class S3StorageTest extends TestCase
         $client = (new \ReflectionMethod(S3Storage::class, 'getClient'))->invoke(null);
         $this->assertInstanceOf(S3Client::class, $client, 'precondition: the class built its client');
 
-        $mock = new MockHandler();
-        foreach ($responses as $response) {
-            $mock->append(function ($cmd, $req) use ($response) {
-                $this->awsCommands[] = $cmd->getName();
-                $this->awsParams[$cmd->getName()][] = $cmd->toArray();
-                $this->awsRequests[$cmd->getName()][] = $req;
-
-                return $response instanceof \Closure ? $response($cmd, $req) : $response;
-            });
-        }
-        $client->getHandlerList()->setHandler($mock);
+        $client->getHandlerList()->setHandler($this->recordingMock($responses));
 
         return $client;
     }
@@ -3571,9 +3582,12 @@ final class S3StorageTest extends TestCase
         $file = $this->bigTempFile(self::FIVE_MIB + 1);
 
         $this->assertFalse(S3Storage::upload('big.bin', $file, false, ['IfNoneMatch' => '*']));
+        $this->assertStringStartsWith("[AWS S3] upload(): \$options may not contain 'IfNoneMatch'", (string) S3Storage::getLastError());
         $this->assertFalse(S3Storage::upload('big.bin', $file, true, ['Bucket' => 'other-bucket']));
+        $this->assertStringStartsWith("[AWS S3] upload(): \$options may not contain 'Bucket'", (string) S3Storage::getLastError());
         $this->assertFalse(S3Storage::upload('big', $file));
-        $this->assertSame([], $this->awsCommands);
+        $this->assertSame("[AWS S3] upload(): The key 'big' in bucket '" . self::TEST_BUCKET . "' must end with an extension.", S3Storage::getLastError());
+        $this->assertSame([], $this->awsCommands, 'refused before any request');
     }
 
     // =====================================================================
@@ -3805,32 +3819,55 @@ final class S3StorageTest extends TestCase
     // =====================================================================
 
     /** @return array<string, array{0: string}> */
-    public static function s3ExpressBucketProvider(): array
+    public static function unsupportedBucketProvider(): array
     {
         return [
-            'directory bucket'         => ['data--usw2-az1--x-s3'],
-            'directory access point'   => ['data--usw2-az1--xa-s3'],
-            'upper case, normalised'   => ['DATA--USE1-AZ4--X-S3'],
+            'S3 Express directory bucket'       => ['data--usw2-az1--x-s3', "ends in '--x-s3', which names an S3 Express One Zone directory bucket; directory buckets are not supported."],
+            'S3 Express access point'           => ['data--usw2-az1--xa-s3', "ends in '--xa-s3', which names an access point of an S3 Express One Zone directory bucket; directory buckets are not supported."],
+            'upper case, normalised'            => ['DATA--USE1-AZ4--X-S3', "ends in '--x-s3', which names an S3 Express One Zone directory bucket; directory buckets are not supported."],
+            'S3 on Outposts access point alias' => ['myap-o0123456789abcde--op-s3', "ends in '--op-s3', which names an S3 on Outposts access point alias, which the SDK sends to an Outposts host of its own; Outposts are not supported."],
         ];
     }
 
-    #[\PHPUnit\Framework\Attributes\DataProvider('s3ExpressBucketProvider')]
-    public function testAnS3ExpressBucketNameIsRefusedEverywhereBeforeAnyRequest(string $bucket): void
+    /**
+     * Every method refuses the name before any request. installMockS3()'s recording sentinel makes
+     * "no request" checkable, and each refusal is asserted by its message: a plain false could also
+     * come from a request that failed.
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('unsupportedBucketProvider')]
+    public function testAnUnsupportedBucketNameIsRefusedEverywhereBeforeAnyRequest(string $bucket, string $why): void
     {
         $this->assertFalse(S3Storage::setBucket($bucket));
-        $this->assertStringContainsString('which names an S3 Express One Zone directory bucket (or one of its access points); directory buckets are not supported', (string) S3Storage::getLastError());
+        $this->assertStringEndsWith($why, (string) S3Storage::getLastError());
         $this->assertNull(S3Storage::getBucket());
 
         $this->installMockS3([]);
         $file = $this->tempFile();
-        $this->assertFalse(S3Storage::upload('a/b.txt', $file, true, [], $bucket));
-        $this->assertFalse(S3Storage::download('a/b.txt', 'TEXT', $bucket));
-        $this->assertFalse(S3Storage::presignedGetUrl('a/b.txt', 60, [], $bucket));
-        $this->assertFalse(S3Storage::presignedPutRequest('a/b.txt', 60, null, [], [], $bucket));
-        $this->assertFalse(S3Storage::list('', false, $bucket));
-        $this->assertFalse(S3Storage::copy('a/b.txt', 'a/c.txt', false, true, [], self::TEST_BUCKET, $bucket));
-        $this->assertFalse(S3Storage::deleteAllVersions('a/b.txt', $bucket));
+        $calls = [
+            'upload'              => static fn () => S3Storage::upload('a/b.txt', $file, true, [], $bucket),
+            'download'            => static fn () => S3Storage::download('a/b.txt', 'TEXT', $bucket),
+            'presignedGetUrl'     => static fn () => S3Storage::presignedGetUrl('a/b.txt', 60, [], $bucket),
+            'presignedPutRequest' => static fn () => S3Storage::presignedPutRequest('a/b.txt', 60, null, [], [], $bucket),
+            'list'                => static fn () => S3Storage::list('', false, $bucket),
+            'copy'                => static fn () => S3Storage::copy('a/b.txt', 'a/c.txt', false, true, [], self::TEST_BUCKET, $bucket),
+            'deleteAllVersions'   => static fn () => S3Storage::deleteAllVersions('a/b.txt', $bucket),
+        ];
+        foreach ($calls as $method => $call) {
+            $this->assertFalse($call(), $method);
+            $this->assertStringStartsWith("[AWS S3] {$method}(): The bucket name", (string) S3Storage::getLastError(), $method);
+            $this->assertStringEndsWith($why, (string) S3Storage::getLastError(), $method);
+        }
         $this->assertSame([], $this->awsCommands, 'refused before any request');
+    }
+
+    /** The recording sentinel itself: a request beyond the queue is recorded, so "no request" can fail. */
+    public function testARequestBeyondTheQueuedResponsesIsRecorded(): void
+    {
+        $this->installMockS3([]);
+
+        $this->assertFalse(S3Storage::find('a/b.txt'));
+        $this->assertSame(['HeadObject'], $this->awsCommands);
+        $this->assertStringContainsString('Unexpected request: the test queued no response for HeadObject.', (string) S3Storage::getLastError());
     }
 
     public function testTheClientIsBuiltWithS3ExpressSessionAuthOff(): void
@@ -3931,16 +3968,17 @@ final class S3StorageTest extends TestCase
     /** @return array<string, array{0: list<string>, 1: list<string>}> */
     public static function nonAscendingListingProvider(): array
     {
+        // [first page, second page, DeleteObjects requests: the first page's, when it is sound]
         return [
-            'the same keys again'      => [['p/1', 'p/2'], ['p/1', 'p/2']],
-            'a key before the last'    => [['p/1', 'p/5'], ['p/3']],
-            'unsorted within a page'   => [['p/2', 'p/1'], ['p/3']],
-            'a key outside the prefix' => [['p/1'], ['q/2']],
+            'the same keys again'      => [['p/1', 'p/2'], ['p/1', 'p/2'], 1],
+            'a key before the last'    => [['p/1', 'p/5'], ['p/3'], 1],
+            'unsorted within a page'   => [['p/2', 'p/1'], ['p/3'], 0],
+            'a key outside the prefix' => [['p/1'], ['q/2'], 1],
         ];
     }
 
     #[\PHPUnit\Framework\Attributes\DataProvider('nonAscendingListingProvider')]
-    public function testAListingThatDoesNotMoveForwardIsRefusedAndNothingOfThatPageDeleted(array $first, array $second): void
+    public function testAListingThatDoesNotMoveForwardIsRefusedAndNothingOfThatPageDeleted(array $first, array $second, int $deletes): void
     {
         $this->installMockS3([self::listPage($first, 't1'), self::listPage($second, null)]);
 
@@ -3954,7 +3992,8 @@ final class S3StorageTest extends TestCase
         $this->assertStringContainsString('returned a key outside the prefix or not after the previous one', (string) S3Storage::getLastError());
         $deleted = array_merge(...array_map(static fn (array $p): array => array_column($p['Delete']['Objects'], 'Key'), $this->awsParams['DeleteObjects'] ?? []));
         $this->assertNotContains('q/2', $deleted, 'a key outside the prefix is never deleted');
-        $this->assertLessThanOrEqual(1, count($this->awsParams['DeleteObjects'] ?? []), 'the bad page is not deleted');
+        $this->assertCount($deletes, $this->awsParams['DeleteObjects'] ?? [], 'only a sound page is deleted; the bad one never');
+        $this->assertSame($deletes === 1 ? $first : [], $deleted);
     }
 
     public function testDeleteRecursiveStopsAtThePageCapAndSaysWhatWasDeleted(): void

@@ -36,15 +36,21 @@ final class S3StorageConnectionTest extends TestCase
     /** @var list<string> */
     private array $tempFiles = [];
 
+    /**
+     * Set to 1 (CI) to make a missing loopback fixture FAIL the class instead of skipping it: the
+     * connection guarantees of S3Storage are only proven here.
+     */
+    private const REQUIRE_ENV = 'PHPHELPER_REQUIRE_LOOPBACK';
+
     public static function setUpBeforeClass(): void
     {
         self::$fixtureDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 's3conn_' . bin2hex(random_bytes(6));
         if (!mkdir(self::$fixtureDir) && !is_dir(self::$fixtureDir)) {
-            self::markTestSkipped('Could not create the fixture directory.');
+            self::fixtureUnavailable('Could not create the fixture directory.', true);
         }
         file_put_contents(self::$fixtureDir . DIRECTORY_SEPARATOR . 'router.php', self::routerSource());
 
-        self::$port = self::findFreePort();
+        self::$port = self::findFreePort(true);
         $descriptors = [1 => ['file', self::$fixtureDir . DIRECTORY_SEPARATOR . 'out.log', 'w'],
                         2 => ['file', self::$fixtureDir . DIRECTORY_SEPARATOR . 'err.log', 'w']];
         $server = @proc_open(
@@ -53,7 +59,7 @@ final class S3StorageConnectionTest extends TestCase
             $pipes
         );
         if (!is_resource($server)) {
-            self::markTestSkipped('Could not start the local PHP built-in server fixture.');
+            self::fixtureUnavailable('Could not start the local PHP built-in server fixture.', true);
         }
         self::$server = $server;
 
@@ -67,10 +73,16 @@ final class S3StorageConnectionTest extends TestCase
             usleep(100_000);
         }
 
-        self::markTestSkipped('The local PHP built-in server fixture never became reachable.');
+        self::fixtureUnavailable('The local PHP built-in server fixture never became reachable.', true);
     }
 
     public static function tearDownAfterClass(): void
+    {
+        self::stopFixture();
+    }
+
+    /** Stops the fixture server and removes its directory (idempotent). */
+    private static function stopFixture(): void
     {
         if (is_resource(self::$server)) {
             proc_terminate(self::$server);
@@ -86,10 +98,28 @@ final class S3StorageConnectionTest extends TestCase
         }
     }
 
+    /**
+     * The loopback fixture cannot run here: a skip — or, with PHPHELPER_REQUIRE_LOOPBACK=1, a
+     * failure. From setUpBeforeClass() ($inClassSetUp), the server and directory are cleaned up
+     * first: PHPUnit does not run tearDownAfterClass() after a skipped or failed class set-up.
+     */
+    private static function fixtureUnavailable(string $reason, bool $inClassSetUp): never
+    {
+        if ($inClassSetUp) {
+            self::stopFixture();
+        }
+
+        $message = $reason . ' Owner: whoever runs the suite (developer machine or CI) — PHP must be able to bind and serve 127.0.0.1 ports, and start PHP_BINARY. Set ' . self::REQUIRE_ENV . '=1 to make this a failure instead of a skip.';
+        if (in_array(strtolower(trim((string) getenv(self::REQUIRE_ENV))), ['1', 'true', 'yes', 'on'], true)) {
+            self::fail($message);
+        }
+        self::markTestSkipped($message);
+    }
+
     protected function setUp(): void
     {
         S3Storage::reset();
-        foreach (['requests.log', 'stream.log', 'flaky.state'] as $log) {
+        foreach (['requests.log', 'stream.log', 'drip.log', 'flaky.state'] as $log) {
             @unlink(self::$fixtureDir . DIRECTORY_SEPARATOR . $log);
         }
 
@@ -128,11 +158,11 @@ final class S3StorageConnectionTest extends TestCase
 
     // ---------------------------------------------------------------- helpers
 
-    private static function findFreePort(): int
+    private static function findFreePort(bool $inClassSetUp = false): int
     {
         $socket = @stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
         if (!is_resource($socket)) {
-            self::markTestSkipped('Could not bind a loopback socket to pick a free port.');
+            self::fixtureUnavailable('Could not bind a loopback socket to pick a free port.', $inClassSetUp);
         }
         $name = (string) stream_socket_get_name($socket, false);
         fclose($socket);
@@ -150,7 +180,8 @@ final class S3StorageConnectionTest extends TestCase
      * - endless.bin: 200, up to 1 GiB flushed in pieces, no Content-Length, until the client hangs
      *   up; how much was sent, and whether the client went away, is logged to stream.log;
      * - flaky.txt: 503 SlowDown (with an XML body) the first time, then the HELLO body;
-     * - drip.txt: declares 1000 bytes and drips one every 0.25 s (a stalling endpoint);
+     * - drip.txt: declares 40 bytes and drips one every 0.25 s (a stalling endpoint); logs its end
+     *   to drip.log;
      * - the bucket itself: ListObjectsV2 and ListObjectVersions that never end (every page
      *   truncated, with a fresh marker and a fresh key), and DeleteObjects (deletes nothing);
      * - any other PUT: 200 with an ETag; any other GET: 404 NoSuchKey.
@@ -236,18 +267,20 @@ switch (\$path) {
         streamPieces(1073741824, \$dir . '/stream.log');
         break;
     case \$prefix . 'drip.txt':
-        // Declares 1000 bytes, then drips one byte every 0.25 s until done or the client hangs up.
+        // Declares 40 bytes, then drips one every 0.25 s (10 s in all) until done or the client
+        // hangs up; how much it sent, and whether the client left, goes to drip.log.
         ignore_user_abort(true);
         header('Content-Type: text/plain');
-        header('Content-Length: 1000');
+        header('Content-Length: 40');
         while (ob_get_level() > 0) {
             ob_end_flush();
         }
-        for (\$i = 0; \$i < 1000 && !connection_aborted(); \$i++) {
+        for (\$i = 0; \$i < 40 && !connection_aborted(); \$i++) {
             echo 'd';
             flush();
             usleep(250000);
         }
+        file_put_contents(\$dir . '/drip.log', json_encode(['sent' => \$i, 'aborted' => connection_aborted() === 1]) . "\\n", FILE_APPEND | LOCK_EX);
         break;
     case \$prefix . 'flaky.txt':
         // 503 with an error body the first time, the object afterwards.
@@ -344,8 +377,81 @@ PHP;
     }
 
     /**
+     * Waits until drip.txt has ended $count times (each logs how much it sent and whether the
+     * client hung up), so no drip still holds the single-threaded fixture when the test ends.
+     *
+     * @return list<array{sent: int, aborted: bool}>
+     */
+    private static function dripOutcomes(int $count): array
+    {
+        $log = self::$fixtureDir . DIRECTORY_SEPARATOR . 'drip.log';
+        for ($attempt = 0; $attempt < 300; $attempt++) {
+            $lines = is_file($log) ? file($log, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) : [];
+            if (count($lines ?: []) >= $count) {
+                return array_map(static fn (string $line): array => json_decode($line, true), $lines);
+            }
+            usleep(100_000);
+        }
+        self::fail("drip.txt did not end {$count} time(s) within 30 s.");
+    }
+
+    /** How many requests asked for $key. */
+    private static function requestsFor(string $key): int
+    {
+        return count(array_filter(self::requests(), static fn (array $r): bool => $r['path'] === '/' . self::BUCKET . '/' . $key));
+    }
+
+    /**
+     * Starts a raw TCP server that answers every connection with a status line and then drips its
+     * HEADERS, one byte every 0.25 s (40 in all, ~10 s), before an empty body — what the PHP
+     * built-in server cannot do. Each connection's end goes to dripper.log.
+     *
+     * @return array{0: resource, 1: int} The process and its port.
+     */
+    private static function startHeaderDripper(): array
+    {
+        $port = self::findFreePort();
+        $script = self::$fixtureDir . DIRECTORY_SEPARATOR . 'dripper.php';
+        file_put_contents($script, '<?php
+[, $port, $dir] = $argv;
+$server = stream_socket_server("tcp://127.0.0.1:{$port}", $errno, $errstr);
+file_put_contents("{$dir}/dripper.ready", "1");
+while (($conn = @stream_socket_accept($server, 120)) !== false) {
+    stream_set_timeout($conn, 5);
+    fread($conn, 65536);
+    $sent = 0;
+    $aborted = @fwrite($conn, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Drip: ") === false;
+    for ($i = 0; $i < 40 && !$aborted; $i++) {
+        usleep(250000);
+        $aborted = @fwrite($conn, "h") !== 1;
+        $sent += $aborted ? 0 : 1;
+    }
+    if (!$aborted) {
+        @fwrite($conn, "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    }
+    file_put_contents("{$dir}/dripper.log", json_encode(["sent" => $sent, "aborted" => $aborted]) . "\n", FILE_APPEND | LOCK_EX);
+    @fclose($conn);
+}
+');
+        @unlink(self::$fixtureDir . DIRECTORY_SEPARATOR . 'dripper.ready');
+        @unlink(self::$fixtureDir . DIRECTORY_SEPARATOR . 'dripper.log');
+        $process = proc_open([PHP_BINARY, $script, (string) $port, self::$fixtureDir], [1 => ['file', self::$fixtureDir . DIRECTORY_SEPARATOR . 'dripper.out', 'w'], 2 => ['file', self::$fixtureDir . DIRECTORY_SEPARATOR . 'dripper.err', 'w']], $pipes);
+        if (!is_resource($process)) {
+            self::fixtureUnavailable('Could not start the header-dripping server.', false);
+        }
+        for ($attempt = 0; $attempt < 100 && !is_file(self::$fixtureDir . DIRECTORY_SEPARATOR . 'dripper.ready'); $attempt++) {
+            usleep(100_000);
+        }
+
+        return [$process, $port];
+    }
+
+    /**
      * Runs download($key, 'DOWNLOAD_STREAM', …) in a child process (it ends every output buffer,
-     * PHPUnit's included) and returns its output and outcome.
+     * PHPUnit's included) and returns its output and outcome. The child gets 60 s: past that it is
+     * terminated and the test fails, so a regression cannot hang the suite. (Its output goes to
+     * files and the child is polled: stream_select() does not work on proc_open() pipes on
+     * Windows.)
      *
      * @return array{body: string, ok: mixed, error: ?string}
      */
@@ -368,18 +474,29 @@ $ok = S3Storage::download($config["key"], "DOWNLOAD_STREAM", ' . var_export(self
 fwrite(STDERR, json_encode(["ok" => $ok, "error" => S3Storage::getLastError()]));
 ');
 
+        $out = $script . '.out';
+        $err = $script . '.err';
         $process = proc_open(
             [PHP_BINARY, $script, json_encode(['endpoint' => $endpoint, 'pins' => $pins, 'key' => $key, 'maxBytes' => $maxBytes, 'timeouts' => $timeouts])],
-            [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+            [1 => ['file', $out, 'w'], 2 => ['file', $err, 'w']],
             $pipes
         );
         self::assertIsResource($process, 'the child process must start');
-        $body = (string) stream_get_contents($pipes[1]);
-        $status = json_decode((string) stream_get_contents($pipes[2]), true);
-        fclose($pipes[1]);
-        fclose($pipes[2]);
+        $deadline = microtime(true) + 60;
+        while (proc_get_status($process)['running'] && microtime(true) < $deadline) {
+            usleep(50_000);
+        }
+        $timedOut = proc_get_status($process)['running'];
+        if ($timedOut) {
+            proc_terminate($process);
+        }
         proc_close($process);
+        $body = (string) file_get_contents($out);
+        $status = json_decode((string) file_get_contents($err), true);
         @unlink($script);
+        @unlink($out);
+        @unlink($err);
+        self::assertFalse($timedOut, 'the child did not finish within 60 s');
         self::assertIsArray($status, 'the child must report its outcome');
 
         return ['body' => $body, 'ok' => $status['ok'], 'error' => $status['error']];
@@ -431,9 +548,12 @@ fwrite(STDERR, json_encode(["ok" => $ok, "error" => S3Storage::getLastError()]))
     {
         self::useEndpoint('127.0.0.1');
         S3Storage::setFollowRedirects(false);
-        S3Storage::setFollowRedirects(true);
+        $this->assertFalse(S3Storage::download('redirect.txt', 'TEXT', self::BUCKET), 'premise: off, the redirect is refused');
+        $this->assertStringContainsString('HTTP 307', (string) S3Storage::getLastError());
 
+        S3Storage::setFollowRedirects(true);
         $this->assertSame(self::HELLO, S3Storage::download('redirect.txt', 'TEXT', self::BUCKET));
+        $this->assertSame(['GET redirect.txt', 'GET redirect.txt', 'GET hello.txt'], self::requestedKeys());
     }
 
     // ---------------------------------------------------------------- pinned addresses
@@ -549,7 +669,9 @@ fwrite(STDERR, json_encode(["ok" => $ok, "error" => S3Storage::getLastError()]))
 
         $outcome = self::endlessOutcome();
         $this->assertTrue($outcome['aborted'], 'the client hung up mid-body');
-        $this->assertLessThan(1073741824, $outcome['sent'], 'the endpoint could not send its whole body');
+        // 100 KB were accepted; what the endpoint got into socket buffers before it noticed the
+        // client was gone is far below this ceiling (it would send 1 GiB).
+        $this->assertLessThan(64 * 1048576, $outcome['sent'], 'the endpoint could not send its whole body');
         $this->assertSame(['GET endless.bin'], self::requestedKeys(), 'refused, not retried');
     }
 
@@ -641,8 +763,9 @@ fwrite(STDERR, json_encode(["ok" => $ok, "error" => S3Storage::getLastError()]))
     // ---------------------------------------------------------------- setTimeouts()
 
     /**
-     * drip.txt declares 1000 bytes and sends one every 0.25 s: unbounded, it holds the request for
-     * four minutes. The SDK retries a timed-out request (3 attempts), so the bound is per attempt.
+     * drip.txt declares 40 bytes and sends one every 0.25 s: unbounded, the request takes ten
+     * seconds and SUCCEEDS. The SDK retries a timed-out request (3 attempts), so the bound is per
+     * attempt; each drip is waited for, and must have been cut short.
      */
     public function testATotalTimeoutEndsAStallingEndpoint(): void
     {
@@ -656,8 +779,7 @@ fwrite(STDERR, json_encode(["ok" => $ok, "error" => S3Storage::getLastError()]))
         $this->assertStringContainsString("Error downloading 'drip.txt'", (string) S3Storage::getLastError());
         $this->assertStringContainsString('cURL error 28', (string) S3Storage::getLastError(), 'the timeout, named');
         $this->assertLessThan(20, $elapsed, 'three attempts of about one second, plus back-off');
-        $this->assertGreaterThanOrEqual(1, count(self::requests()));
-        $this->assertLessThanOrEqual(3, count(self::requests()));
+        $this->assertDripsCutShort(self::requestsFor('drip.txt'));
     }
 
     public function testALowSpeedBoundEndsAStallingEndpointOnAPinnedConnection(): void
@@ -672,26 +794,111 @@ fwrite(STDERR, json_encode(["ok" => $ok, "error" => S3Storage::getLastError()]))
         $this->assertStringContainsString('cURL error 28', (string) S3Storage::getLastError());
         $this->assertLessThan(20, microtime(true) - $started);
         $this->assertSame(self::PINNED_HOST . ':' . self::$port, self::requests()[0]['host'] ?? null, 'through the pin');
+        $this->assertDripsCutShort(self::requestsFor('drip.txt'));
     }
 
-    /** Unpinned, DOWNLOAD_STREAM reads the body itself (PHP-stream handler): the relay keeps the bound. */
-    public function testTheDownloadStreamRelayKeepsTheTotalTimeout(): void
+    /** A request's own '@http' timeouts cannot loosen the bounds of a pinned connection. */
+    public function testARequestsOwnTimeoutsCannotLoosenTheBoundsOfAPinnedConnection(): void
+    {
+        self::useEndpoint(self::PINNED_HOST);
+        $this->assertTrue(S3Storage::setPinnedAddresses([self::pin()]));
+        $this->assertTrue(S3Storage::setTimeouts(null, 1));
+        $file = $this->tempPath('upload.txt');
+        file_put_contents($file, 'payload');
+
+        $started = microtime(true);
+        $result = S3Storage::upload('drip.txt', $file, true, ['@http' => ['timeout' => 300, 'read_timeout' => 300, 'connect_timeout' => 300]], self::BUCKET);
+
+        $this->assertFalse($result, 'unbounded, the drip would have answered after ten seconds');
+        $this->assertStringContainsString('cURL error 28', (string) S3Storage::getLastError());
+        $this->assertLessThan(20, microtime(true) - $started);
+        $this->assertDripsCutShort(self::requestsFor('drip.txt'));
+    }
+
+    /** Nor its own low-speed cURL options with redirects off (the hardened, unpinned handler). */
+    public function testARequestsOwnLowSpeedOptionsCannotLoosenTheBoundWithRedirectsOff(): void
+    {
+        self::useEndpoint('127.0.0.1');
+        S3Storage::setFollowRedirects(false);
+        $this->assertTrue(S3Storage::setTimeouts(null, null, ['bytes' => 100, 'seconds' => 1]));
+        $file = $this->tempPath('upload.txt');
+        file_put_contents($file, 'payload');
+
+        $result = S3Storage::upload('drip.txt', $file, true, ['@http' => [
+            'curl'    => [CURLOPT_LOW_SPEED_LIMIT => 1, CURLOPT_LOW_SPEED_TIME => 300],
+            'timeout' => 300,
+        ]], self::BUCKET);
+
+        $this->assertFalse($result);
+        $this->assertStringContainsString('cURL error 28', (string) S3Storage::getLastError());
+        $this->assertDripsCutShort(self::requestsFor('drip.txt'));
+    }
+
+    /**
+     * With a time bound, DOWNLOAD_STREAM goes through cURL like every other request: the stalling
+     * body is cut by the bound, and nothing is relayed (the object is received before the relay).
+     */
+    public function testADownloadStreamWithATimeBoundGoesThroughCurl(): void
     {
         $started = microtime(true);
         $outcome = self::downloadStreamInChild('http://127.0.0.1:' . self::$port, null, 'drip.txt', null, [null, 1, null]);
 
         $this->assertFalse($outcome['ok']);
-        $this->assertStringContainsString("'drip.txt' in bucket '" . self::BUCKET . "' took longer than the total timeout of 1 s (setTimeouts()); the relay stopped after", (string) $outcome['error']);
+        $this->assertStringContainsString("Error downloading 'drip.txt'", (string) $outcome['error']);
+        $this->assertStringContainsString('cURL error 28', (string) $outcome['error']);
+        $this->assertSame('', $outcome['body'], 'received before relayed: nothing reached the client');
         $this->assertLessThan(20, microtime(true) - $started);
-        $this->assertLessThan(1000, strlen($outcome['body']));
+        $this->assertDripsCutShort(self::requestsFor('drip.txt'));
     }
 
-    public function testTheDownloadStreamRelayKeepsTheLowSpeedBound(): void
+    /** @return array<string, array{0: array}> */
+    public static function timeBoundProvider(): array
     {
-        $outcome = self::downloadStreamInChild('http://127.0.0.1:' . self::$port, null, 'drip.txt', null, [null, null, ['bytes' => 100, 'seconds' => 1]]);
+        return [
+            'total'     => [[null, 1, null]],
+            'low speed' => [[null, null, ['bytes' => 100, 'seconds' => 1]]],
+        ];
+    }
 
-        $this->assertFalse($outcome['ok']);
-        $this->assertStringContainsString('arrived slower than 100 bytes/s for 1 s (setTimeouts()); the relay stopped after', (string) $outcome['error']);
+    /**
+     * A server that drips its HEADERS: Guzzle's PHP-stream handler, which DOWNLOAD_STREAM used to
+     * stream through, bounds each read — and every byte arrives within it — so it waited the whole
+     * ten seconds and then succeeded. Through cURL the bound covers the whole response.
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('timeBoundProvider')]
+    public function testADownloadStreamWithATimeBoundEndsADripOfHeaders(array $timeouts): void
+    {
+        [$dripper, $port] = self::startHeaderDripper();
+        try {
+            $started = microtime(true);
+            $outcome = self::downloadStreamInChild('http://127.0.0.1:' . $port, null, 'any.txt', null, $timeouts);
+            $elapsed = microtime(true) - $started;
+
+            $this->assertFalse($outcome['ok'], 'the header drip must not be waited out');
+            $this->assertStringContainsString('cURL error 28', (string) $outcome['error']);
+            $this->assertLessThan(20, $elapsed);
+
+            $log = self::$fixtureDir . DIRECTORY_SEPARATOR . 'dripper.log';
+            for ($attempt = 0; $attempt < 100 && count(file($log, FILE_SKIP_EMPTY_LINES) ?: []) < 1; $attempt++) {
+                usleep(100_000);
+            }
+            foreach (file($log, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [] as $line) {
+                $this->assertLessThan(40, json_decode($line, true)['sent'], 'every attempt was cut mid-headers');
+            }
+        } finally {
+            proc_terminate($dripper);
+            proc_close($dripper);
+        }
+    }
+
+    /** Every drip of this test ended, each cut short by the client (not sent whole). */
+    private function assertDripsCutShort(int $drips): void
+    {
+        $this->assertGreaterThanOrEqual(1, $drips, 'premise: the drip was asked for');
+        $this->assertLessThanOrEqual(3, $drips, 'at most the SDK\'s three attempts');
+        foreach (self::dripOutcomes($drips) as $outcome) {
+            $this->assertLessThan(40, $outcome['sent'], 'the drip was cut short');
+        }
     }
 
     // ---------------------------------------------------------------- listings that never end
@@ -736,11 +943,17 @@ fwrite(STDERR, json_encode(["ok" => $ok, "error" => S3Storage::getLastError()]))
         $file = $this->tempPath('upload.txt');
         file_put_contents($file, 'payload');
 
-        $this->assertFalse(S3Storage::download('hello.txt', 'TEXT', $express));
-        $this->assertStringContainsString('directory buckets are not supported', (string) S3Storage::getLastError());
-        $this->assertFalse(S3Storage::upload('hello.txt', $file, true, [], $express));
-        $this->assertFalse(S3Storage::presignedGetUrl('hello.txt', 60, [], $express));
-        $this->assertFalse(S3Storage::list('', false, $express));
+        // Each refusal by its message: a plain false could also be a request that failed.
+        foreach ([
+            'download'        => static fn () => S3Storage::download('hello.txt', 'TEXT', $express),
+            'upload'          => static fn () => S3Storage::upload('hello.txt', $file, true, [], $express),
+            'presignedGetUrl' => static fn () => S3Storage::presignedGetUrl('hello.txt', 60, [], $express),
+            'list'            => static fn () => S3Storage::list('', false, $express),
+        ] as $method => $call) {
+            $this->assertFalse($call(), $method);
+            $this->assertStringStartsWith("[AWS S3] {$method}(): The bucket name '{$express}' ends in '--x-s3'", (string) S3Storage::getLastError(), $method);
+            $this->assertStringEndsWith('directory buckets are not supported.', (string) S3Storage::getLastError(), $method);
+        }
 
         // Past the name check, straight through the class's own client: still nothing leaves.
         $client = (new \ReflectionMethod(S3Storage::class, 'getClient'))->invoke(null);
@@ -776,6 +989,30 @@ fwrite(STDERR, json_encode(["ok" => $ok, "error" => S3Storage::getLastError()]))
         $this->assertIsString($url, (string) S3Storage::getLastError());
         $this->assertFalse($handlerCalled, 'the caller\'s handler would have replaced the whole cURL stack');
         $this->assertSame(['PUT pinned.txt'], self::requestedKeys(), 'reached the pinned address, not the one CURLOPT_CONNECT_TO named');
+    }
+
+    /**
+     * Nor can it turn TLS verification off: its 'verify' is dropped. Proven over http with a
+     * 'verify' that names a CA bundle that does not exist — Guzzle's cURL handler refuses such a
+     * request before connecting, whatever the scheme, so the request only goes out if 'verify'
+     * was dropped.
+     */
+    public function testARequestsOwnVerifyCannotReachAPinnedConnection(): void
+    {
+        $file = $this->tempPath('upload.txt');
+        file_put_contents($file, 'payload');
+        $verify = ['@http' => ['verify' => self::$fixtureDir . DIRECTORY_SEPARATOR . 'no-such-ca-bundle']];
+
+        // Premise: unpinned, the request's own 'verify' does reach the HTTP layer.
+        self::useEndpoint('127.0.0.1');
+        $this->assertFalse(S3Storage::upload('pinned.txt', $file, true, $verify, self::BUCKET));
+        $this->assertStringContainsString('SSL CA bundle not found', (string) S3Storage::getLastError());
+        $this->assertSame([], self::requests());
+
+        self::useEndpoint(self::PINNED_HOST);
+        $this->assertTrue(S3Storage::setPinnedAddresses([self::pin()]));
+        $this->assertIsString(S3Storage::upload('pinned.txt', $file, true, $verify, self::BUCKET), (string) S3Storage::getLastError());
+        $this->assertSame(['PUT pinned.txt'], self::requestedKeys());
     }
 
     /** With a pin, the only literal address that needs no entry is the endpoint's own. */
