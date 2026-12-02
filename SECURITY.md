@@ -703,11 +703,32 @@ Argon2id via `password_hash`/`password_verify`. Never use the encryption helpers
   an error: the SDK would otherwise read an unfollowed redirect as an empty success, so an upload
   answered with a 307 would have reported the object stored. `S3Storage::setPinnedAddresses()`
   takes the `curlResolve` entries of `HTTP::resolvePublicUrl()` and pins every request to them:
-  a request whose `host:port` has no entry is refused before connecting (a literal-address host
-  needs none), the connection is made by cURL only (Guzzle's PHP-stream handler, which it would use
-  for streamed downloads or without ext-curl, cannot pin — and without ext-curl every call fails),
-  with no proxy (not even the environment's) and no redirect. TLS verification is unchanged, and
-  checks the certificate against the host name.
+  a request whose `host:port` has no entry is refused before connecting (only the `setEndpoint()`
+  host, when it is a literal address, needs none — any other literal address is refused), the
+  connection is made by cURL only (Guzzle's PHP-stream handler, which it would use for streamed
+  downloads or without ext-curl, cannot pin — and without ext-curl every call fails), with no
+  proxy (not even the environment's) and no redirect. A request's own `@http` options cannot
+  loosen it: their `curl` options are discarded (only the pinned `CURLOPT_RESOLVE` and the
+  low-speed limit are set) and so is a `handler`, which would replace the whole cURL stack. TLS
+  verification is unchanged, and checks the certificate against the host name.
+- **S3 Express One Zone is refused.** For a bucket name ending in `--x-s3` (directory buckets) or
+  `--xa-s3` (their access points) the AWS SDK switches to S3 Express signing, whose session
+  credentials it fetches through a second client of its own — with no endpoint, pin or timeout of
+  `S3Storage`, the host's own AWS credentials (the instance-metadata service included), the
+  environment's proxies and redirects followed — even while presigning. `S3Storage` refuses those
+  names everywhere, before any request, and builds its client with
+  `disable_express_session_auth`, so that second client cannot exist.
+- **S3 time and listing bounds** — `S3Storage::setTimeouts($connect, $total, $lowSpeed)` bounds
+  every request (opt-in: by default cURL waits 300 s to connect and has no total bound, so a
+  stalling endpoint holds the worker). The bounds are per request — the SDK retries a timed-out one,
+  three attempts in its default mode — and are forced over a request's own options on a pinned
+  connection; the `DOWNLOAD_STREAM` relay keeps them while it reads. Every listing loop (`list()`,
+  `delete($recursive)`, `deleteAllVersions()`) fails closed when the service stops moving forward
+  — a marker it already followed, a key outside the prefix or not after the previous one (checked
+  before `delete()` acts on the page) — and after `setMaxListPages()` pages (100,000 by default);
+  `listUploadedParts()` needs ascending part markers below 10,000. Service text that reaches
+  `getLastError()` (error messages, the per-key failures of a deletion) has its control bytes
+  escaped.
 - **S3 downloads and versions** — `S3Storage::download(..., $maxBytes)` refuses an object over the
   limit: before its body when the response declares a larger `Content-Length`, otherwise at the
   first byte past the limit, which a sink refuses (cURL aborts the transfer), so no more than the
@@ -721,7 +742,8 @@ Argon2id via `password_hash`/`password_verify`. Never use the encryption helpers
   bytes, which S3 verifies, so the object's checksum is composite (`…-<parts>`), not the SHA-256 of
   the file; a whole-file checksum value in `$options` is refused for it. `$overwrite = false` puts
   `If-None-Match: *` on the completion (the parts are sent before S3 can refuse), and any failure
-  aborts the upload so no part is left stored.
+  aborts the upload so no part is left stored. The URL it returns is built by the SDK from the
+  endpoint, bucket and key — never the completion's `<Location>`, which is the server's text.
 - **XML** — `Parser::xmlToArray` parses **content only** (files go through `xmlFileToArray`),
   blocks external entities with `LIBXML_NONET`, and restores the previous entity loader afterwards.
   `Parser::arrayToXml` serializes only public object state, validates the root name, and writes a
@@ -782,6 +804,6 @@ Argon2id via `password_hash`/`password_verify`. Never use the encryption helpers
   a throwaway bucket that a no-overwrite `upload()` of a file above the multipart threshold is
   refused when the key exists: one that ignored `If-None-Match` on `CompleteMultipartUpload` would
   overwrite. An S3 endpoint that comes from outside (a tenant's own bucket) is an SSRF target like
-  any URL: vet it with `HTTP::resolvePublicUrl` and pin it with `S3Storage::setPinnedAddresses`, and
-  bound what you download from it (`$maxBytes`).
+  any URL: vet it with `HTTP::resolvePublicUrl` and pin it with `S3Storage::setPinnedAddresses`,
+  bound what you download from it (`$maxBytes`) and how long it may take (`setTimeouts`).
 - **Seeds** — `System::makeSeed` produces a seed for `mt_rand`-style generators, not a secret.

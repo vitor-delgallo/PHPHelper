@@ -150,6 +150,9 @@ final class S3StorageConnectionTest extends TestCase
      * - endless.bin: 200, up to 1 GiB flushed in pieces, no Content-Length, until the client hangs
      *   up; how much was sent, and whether the client went away, is logged to stream.log;
      * - flaky.txt: 503 SlowDown (with an XML body) the first time, then the HELLO body;
+     * - drip.txt: declares 1000 bytes and drips one every 0.25 s (a stalling endpoint);
+     * - the bucket itself: ListObjectsV2 and ListObjectVersions that never end (every page
+     *   truncated, with a fresh marker and a fresh key), and DeleteObjects (deletes nothing);
      * - any other PUT: 200 with an ETag; any other GET: 404 NoSuchKey.
      */
     private static function routerSource(): string
@@ -163,11 +166,36 @@ final class S3StorageConnectionTest extends TestCase
 \$dir = __DIR__;
 \$path = (string) parse_url(\$_SERVER['REQUEST_URI'], PHP_URL_PATH);
 \$method = \$_SERVER['REQUEST_METHOD'];
-file_put_contents(\$dir . '/requests.log', json_encode(['method' => \$method, 'path' => \$path, 'host' => \$_SERVER['HTTP_HOST'] ?? '']) . "\\n", FILE_APPEND | LOCK_EX);
-if (\$method === 'PUT') {
+file_put_contents(\$dir . '/requests.log', json_encode(['method' => \$method, 'path' => \$path, 'host' => \$_SERVER['HTTP_HOST'] ?? '', 'query' => \$_SERVER['QUERY_STRING'] ?? '']) . "\\n", FILE_APPEND | LOCK_EX);
+if (\$method === 'PUT' || \$method === 'POST') {
     file_get_contents('php://input');
 }
 \$prefix = {$bucket};
+parse_str(\$_SERVER['QUERY_STRING'] ?? '', \$query);
+
+// The bucket itself: listings that never end (a fresh marker and a fresh key on every page) and
+// DeleteObjects.
+if (rtrim(\$path, '/') === rtrim(\$prefix, '/')) {
+    header('Content-Type: application/xml');
+    \$xml = '<?xml version="1.0" encoding="UTF-8"?>';
+    \$ns = 'xmlns="http://s3.amazonaws.com/doc/2006-03-01/"';
+    if (\$method === 'POST' && array_key_exists('delete', \$query)) {
+        echo \$xml, "<DeleteResult {\$ns}></DeleteResult>";
+    } elseif (array_key_exists('versions', \$query)) {
+        \$n = (int) substr((string) (\$query['version-id-marker'] ?? 'v0'), 1);
+        echo \$xml, "<ListVersionsResult {\$ns}><Name>x</Name><Prefix>a.pdf</Prefix><IsTruncated>true</IsTruncated>",
+            '<NextKeyMarker>a.pdf</NextKeyMarker><NextVersionIdMarker>v', \$n + 1, '</NextVersionIdMarker>',
+            '<Version><Key>a.pdf</Key><VersionId>v', \$n, '</VersionId><IsLatest>false</IsLatest><Size>1</Size></Version>',
+            '</ListVersionsResult>';
+    } else {
+        \$n = (int) substr((string) (\$query['continuation-token'] ?? 'tok-0'), 4);
+        echo \$xml, "<ListBucketResult {\$ns}><Name>x</Name><Prefix>endless/</Prefix><KeyCount>1</KeyCount><MaxKeys>1000</MaxKeys>",
+            '<IsTruncated>true</IsTruncated><NextContinuationToken>tok-', \$n + 1, '</NextContinuationToken>',
+            '<Contents><Key>endless/', sprintf('%08d', \$n), '.txt</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified>',
+            '<ETag>&quot;e&quot;</ETag><Size>1</Size><StorageClass>STANDARD</StorageClass></Contents></ListBucketResult>';
+    }
+    return;
+}
 
 function streamPieces(int \$total, ?string \$log): void
 {
@@ -206,6 +234,20 @@ switch (\$path) {
         break;
     case \$prefix . 'endless.bin':
         streamPieces(1073741824, \$dir . '/stream.log');
+        break;
+    case \$prefix . 'drip.txt':
+        // Declares 1000 bytes, then drips one byte every 0.25 s until done or the client hangs up.
+        ignore_user_abort(true);
+        header('Content-Type: text/plain');
+        header('Content-Length: 1000');
+        while (ob_get_level() > 0) {
+            ob_end_flush();
+        }
+        for (\$i = 0; \$i < 1000 && !connection_aborted(); \$i++) {
+            echo 'd';
+            flush();
+            usleep(250000);
+        }
         break;
     case \$prefix . 'flaky.txt':
         // 503 with an error body the first time, the object afterwards.
@@ -307,7 +349,7 @@ PHP;
      *
      * @return array{body: string, ok: mixed, error: ?string}
      */
-    private static function downloadStreamInChild(string $endpoint, ?array $pins, string $key, ?int $maxBytes): array
+    private static function downloadStreamInChild(string $endpoint, ?array $pins, string $key, ?int $maxBytes, ?array $timeouts = null): array
     {
         $script = self::$fixtureDir . DIRECTORY_SEPARATOR . 'child-' . bin2hex(random_bytes(4)) . '.php';
         file_put_contents($script, '<?php require ' . var_export(dirname(__DIR__) . '/vendor/autoload.php', true) . ';
@@ -319,12 +361,15 @@ S3Storage::setEndpoint($config["endpoint"]);
 if ($config["pins"] !== null) {
     S3Storage::setPinnedAddresses($config["pins"]);
 }
+if ($config["timeouts"] !== null) {
+    S3Storage::setTimeouts(...$config["timeouts"]);
+}
 $ok = S3Storage::download($config["key"], "DOWNLOAD_STREAM", ' . var_export(self::BUCKET, true) . ', $config["maxBytes"]);
 fwrite(STDERR, json_encode(["ok" => $ok, "error" => S3Storage::getLastError()]));
 ');
 
         $process = proc_open(
-            [PHP_BINARY, $script, json_encode(['endpoint' => $endpoint, 'pins' => $pins, 'key' => $key, 'maxBytes' => $maxBytes])],
+            [PHP_BINARY, $script, json_encode(['endpoint' => $endpoint, 'pins' => $pins, 'key' => $key, 'maxBytes' => $maxBytes, 'timeouts' => $timeouts])],
             [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
             $pipes
         );
@@ -400,7 +445,7 @@ fwrite(STDERR, json_encode(["ok" => $ok, "error" => S3Storage::getLastError()]))
 
         $this->assertSame(self::HELLO, S3Storage::download('hello.txt', 'TEXT', self::BUCKET), (string) S3Storage::getLastError());
         $this->assertSame(
-            [['method' => 'GET', 'path' => '/' . self::BUCKET . '/hello.txt', 'host' => self::PINNED_HOST . ':' . self::$port]],
+            [['method' => 'GET', 'path' => '/' . self::BUCKET . '/hello.txt', 'host' => self::PINNED_HOST . ':' . self::$port, 'query' => '']],
             self::requests(),
             'the request kept its host name (TLS would check the certificate against it) and reached the pinned address'
         );
@@ -591,5 +636,168 @@ fwrite(STDERR, json_encode(["ok" => $ok, "error" => S3Storage::getLastError()]))
         $this->assertStringContainsString('larger than the limit of 196608 bytes; the relay stopped after', (string) $outcome['error']);
         $this->assertLessThanOrEqual(3 * 65536, strlen($outcome['body']), 'never more than the limit reaches the client');
         $this->assertTrue(self::endlessOutcome()['aborted']);
+    }
+
+    // ---------------------------------------------------------------- setTimeouts()
+
+    /**
+     * drip.txt declares 1000 bytes and sends one every 0.25 s: unbounded, it holds the request for
+     * four minutes. The SDK retries a timed-out request (3 attempts), so the bound is per attempt.
+     */
+    public function testATotalTimeoutEndsAStallingEndpoint(): void
+    {
+        self::useEndpoint('127.0.0.1');
+        $this->assertTrue(S3Storage::setTimeouts(null, 1));
+
+        $started = microtime(true);
+        $this->assertFalse(S3Storage::download('drip.txt', 'TEXT', self::BUCKET));
+        $elapsed = microtime(true) - $started;
+
+        $this->assertStringContainsString("Error downloading 'drip.txt'", (string) S3Storage::getLastError());
+        $this->assertStringContainsString('cURL error 28', (string) S3Storage::getLastError(), 'the timeout, named');
+        $this->assertLessThan(20, $elapsed, 'three attempts of about one second, plus back-off');
+        $this->assertGreaterThanOrEqual(1, count(self::requests()));
+        $this->assertLessThanOrEqual(3, count(self::requests()));
+    }
+
+    public function testALowSpeedBoundEndsAStallingEndpointOnAPinnedConnection(): void
+    {
+        self::useEndpoint(self::PINNED_HOST);
+        $this->assertTrue(S3Storage::setPinnedAddresses([self::pin()]));
+        $this->assertTrue(S3Storage::setTimeouts(5, null, ['bytes' => 100, 'seconds' => 1]));
+
+        $started = microtime(true);
+        $this->assertFalse(S3Storage::download('drip.txt', 'TEXT', self::BUCKET));
+
+        $this->assertStringContainsString('cURL error 28', (string) S3Storage::getLastError());
+        $this->assertLessThan(20, microtime(true) - $started);
+        $this->assertSame(self::PINNED_HOST . ':' . self::$port, self::requests()[0]['host'] ?? null, 'through the pin');
+    }
+
+    /** Unpinned, DOWNLOAD_STREAM reads the body itself (PHP-stream handler): the relay keeps the bound. */
+    public function testTheDownloadStreamRelayKeepsTheTotalTimeout(): void
+    {
+        $started = microtime(true);
+        $outcome = self::downloadStreamInChild('http://127.0.0.1:' . self::$port, null, 'drip.txt', null, [null, 1, null]);
+
+        $this->assertFalse($outcome['ok']);
+        $this->assertStringContainsString("'drip.txt' in bucket '" . self::BUCKET . "' took longer than the total timeout of 1 s (setTimeouts()); the relay stopped after", (string) $outcome['error']);
+        $this->assertLessThan(20, microtime(true) - $started);
+        $this->assertLessThan(1000, strlen($outcome['body']));
+    }
+
+    public function testTheDownloadStreamRelayKeepsTheLowSpeedBound(): void
+    {
+        $outcome = self::downloadStreamInChild('http://127.0.0.1:' . self::$port, null, 'drip.txt', null, [null, null, ['bytes' => 100, 'seconds' => 1]]);
+
+        $this->assertFalse($outcome['ok']);
+        $this->assertStringContainsString('arrived slower than 100 bytes/s for 1 s (setTimeouts()); the relay stopped after', (string) $outcome['error']);
+    }
+
+    // ---------------------------------------------------------------- listings that never end
+
+    public function testAListingThatNeverEndsStopsAtThePageCap(): void
+    {
+        self::useEndpoint('127.0.0.1');
+        $this->assertTrue(S3Storage::setMaxListPages(5));
+
+        $this->assertFalse(S3Storage::list('endless/', false, self::BUCKET));
+        $this->assertStringContainsString('is still truncated after 5 pages, the cap of setMaxListPages(); stopped. Refusing to return a partial list as complete.', (string) S3Storage::getLastError());
+        $this->assertCount(5, self::requests(), 'five ListObjectsV2 requests, not one more');
+        $this->assertSame(['GET'], array_values(array_unique(array_column(self::requests(), 'method'))));
+    }
+
+    public function testADeletionWhoseListingNeverEndsStopsAtThePageCap(): void
+    {
+        self::useEndpoint('127.0.0.1');
+        $this->assertTrue(S3Storage::setMaxListPages(5));
+
+        $this->assertFalse(S3Storage::delete('endless/', true, self::BUCKET));
+        $this->assertStringContainsString('the cap of setMaxListPages(); stopped. 5 object(s) were deleted.', (string) S3Storage::getLastError());
+        $this->assertSame(5, count(array_filter(self::requests(), static fn (array $r): bool => $r['method'] === 'GET')));
+
+        $this->assertFalse(S3Storage::deleteAllVersions('a.pdf', self::BUCKET));
+        $this->assertStringContainsString('the cap of setMaxListPages(); stopped. 5 version(s) were deleted.', (string) S3Storage::getLastError());
+        $this->assertSame(10, count(array_filter(self::requests(), static fn (array $r): bool => $r['method'] === 'GET')));
+    }
+
+    // ---------------------------------------------------------------- S3 Express, request options
+
+    /**
+     * A directory-bucket name would switch the SDK to S3 Express, whose session credentials it
+     * fetches through a client of its own: no endpoint, no pin, the host's own AWS credentials.
+     * Refused by name, and with session auth off nothing but the pinned address is ever asked.
+     */
+    public function testAnS3ExpressBucketReachesNothingButThePinnedAddress(): void
+    {
+        self::useEndpoint(self::PINNED_HOST);
+        $this->assertTrue(S3Storage::setPinnedAddresses([self::pin()]));
+        $express = 'data--usw2-az1--x-s3';
+        $file = $this->tempPath('upload.txt');
+        file_put_contents($file, 'payload');
+
+        $this->assertFalse(S3Storage::download('hello.txt', 'TEXT', $express));
+        $this->assertStringContainsString('directory buckets are not supported', (string) S3Storage::getLastError());
+        $this->assertFalse(S3Storage::upload('hello.txt', $file, true, [], $express));
+        $this->assertFalse(S3Storage::presignedGetUrl('hello.txt', 60, [], $express));
+        $this->assertFalse(S3Storage::list('', false, $express));
+
+        // Past the name check, straight through the class's own client: still nothing leaves.
+        $client = (new \ReflectionMethod(S3Storage::class, 'getClient'))->invoke(null);
+        $this->assertFalse($client->getConfig('s3_express_identity_provider'), 'no session client can be built');
+        try {
+            $client->headObject(['Bucket' => $express, 'Key' => 'hello.txt']);
+            $this->fail('the request must be refused');
+        } catch (\Aws\Exception\AwsException $e) {
+            $this->assertStringContainsString("'{$express}." . self::PINNED_HOST . ':' . self::$port . "' has no pinned address; nothing was sent", $e->getMessage());
+        }
+        $this->assertSame([], self::requests(), 'nothing reached the network');
+    }
+
+    /** What a request carries in its own '@http' cannot loosen the pin. */
+    public function testARequestsOwnCurlOptionsHandlerAndProxyCannotLoosenThePin(): void
+    {
+        self::useEndpoint(self::PINNED_HOST);
+        $this->assertTrue(S3Storage::setPinnedAddresses([self::pin()]));
+        $dead = self::findFreePort(); // nothing listens there
+        $handlerCalled = false;
+        $file = $this->tempPath('upload.txt');
+        file_put_contents($file, 'payload');
+
+        $url = S3Storage::upload('pinned.txt', $file, true, ['@http' => [
+            'curl'    => [CURLOPT_CONNECT_TO => [self::PINNED_HOST . ':' . self::$port . ':127.0.0.1:' . $dead]],
+            'handler' => static function () use (&$handlerCalled) {
+                $handlerCalled = true;
+                return \GuzzleHttp\Promise\Create::rejectionFor(new \RuntimeException('the request went through the caller\'s handler'));
+            },
+            'proxy'   => 'http://127.0.0.1:' . $dead,
+        ]], self::BUCKET);
+
+        $this->assertIsString($url, (string) S3Storage::getLastError());
+        $this->assertFalse($handlerCalled, 'the caller\'s handler would have replaced the whole cURL stack');
+        $this->assertSame(['PUT pinned.txt'], self::requestedKeys(), 'reached the pinned address, not the one CURLOPT_CONNECT_TO named');
+    }
+
+    /** With a pin, the only literal address that needs no entry is the endpoint's own. */
+    public function testOnlyTheEndpointsOwnLiteralAddressPassesThePin(): void
+    {
+        self::useEndpoint('127.0.0.1');
+        $this->assertTrue(S3Storage::setPinnedAddresses([]));
+        $handler = (new \ReflectionMethod(S3Storage::class, 'connectionHandler'))->invoke(null);
+        $send = static function (string $url) use ($handler): string {
+            try {
+                return (string) $handler(new \GuzzleHttp\Psr7\Request('GET', $url), [])->wait()->getBody();
+            } catch (\GuzzleHttp\Promise\RejectionException $e) {
+                return 'refused: ' . $e->getReason()['exception']->getMessage();
+            }
+        };
+        $path = '/' . self::BUCKET . '/hello.txt';
+        $other = self::$port === 65535 ? 65534 : self::$port + 1;
+
+        $this->assertSame(self::HELLO, $send('http://127.0.0.1:' . self::$port . $path));
+        $this->assertStringContainsString("'127.0.0.2:" . self::$port . "' has no pinned address", $send('http://127.0.0.2:' . self::$port . $path));
+        $this->assertStringContainsString("'127.0.0.1:" . $other . "' has no pinned address", $send('http://127.0.0.1:' . $other . $path));
+        $this->assertStringContainsString("'[::1]:" . self::$port . "' has no pinned address", $send('http://[::1]:' . self::$port . $path));
+        $this->assertSame(['GET hello.txt'], self::requestedKeys());
     }
 }

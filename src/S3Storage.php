@@ -36,6 +36,10 @@ use Aws\Exception\AwsException;
  * - Downloads bounded by a byte limit (download()'s $maxBytes).
  * - A hardened connection: no HTTP redirect followed (setFollowRedirects()), and the connection
  *   pinned to addresses the caller vetted (setPinnedAddresses()).
+ * - Time bounds on every request (setTimeouts(), opt-in), and listings that cannot loop for ever
+ *   (setMaxListPages(), and a check that every page moves forward).
+ * - Not supported: S3 Express One Zone directory buckets (names ending in "--x-s3" / "--xa-s3"
+ *   are refused; see validateBucketName()).
  * - Read and replace an object's user metadata.
  * - Register and query the last error message.
  *
@@ -155,6 +159,20 @@ class S3Storage
      * but the last has this same size, which Cloudflare R2 requires.
      */
     private const MULTIPART_PART_BYTES = 8388608;
+
+    /**
+     * Default of setMaxListPages(): the most pages one listing call follows (100,000 pages of up
+     * to 1000 keys: 100 million keys).
+     */
+    private const DEFAULT_MAX_LIST_PAGES = 100000;
+
+    /**
+     * Bucket-name suffixes the SDK routes to S3 Express One Zone (directory buckets, and their
+     * access points), refused by validateBucketName(): see there.
+     *
+     * @var string[]
+     */
+    private const S3_EXPRESS_SUFFIXES = ['--x-s3', '--xa-s3'];
 
     /** S3's limit on user metadata: the bytes of every key and value together. */
     private const USER_METADATA_MAX_BYTES = 2048;
@@ -298,6 +316,27 @@ class S3Storage
     private static ?int $multipartThreshold = null;
 
     /**
+     * The time bounds of every request (see setTimeouts()): seconds to connect, seconds for the
+     * whole request, and the lowest transfer rate accepted (['bytes' => int, 'seconds' => int]);
+     * null for none.
+     */
+    private static ?int $connectTimeout = null;
+
+    /** @see $connectTimeout */
+    private static ?int $totalTimeout = null;
+
+    /** @var array{bytes: int, seconds: int}|null @see $connectTimeout */
+    private static ?array $lowSpeed = null;
+
+    /**
+     * The most pages one listing call follows (see setMaxListPages()), or null for
+     * DEFAULT_MAX_LIST_PAGES.
+     *
+     * @var int|null
+     */
+    private static ?int $maxListPages = null;
+
+    /**
      * AWS access key used to authenticate requests to S3.
      *
      * - Can be manually defined through setKey().
@@ -376,6 +415,10 @@ class S3Storage
         self::$followRedirects = true;
         self::$pinnedAddresses = null;
         self::$multipartThreshold = null;
+        self::$connectTimeout = null;
+        self::$totalTimeout = null;
+        self::$lowSpeed = null;
+        self::$maxListPages = null;
         self::$key = null;
         self::$secret = null;
         self::$noOperation = false;
@@ -652,24 +695,32 @@ class S3Storage
      *
      * While pinned, for every request:
      * - its host:port must be one of the pinned entries, or the request is REFUSED before any
-     *   connection (false, with getLastError() naming the host:port). A host that is a literal IP
-     *   address needs no entry: no DNS is involved (resolvePublicUrl() returns no entry for one).
-     *   Mind the addressing style: virtual-host style sends to "<bucket>.<host>", which needs its
-     *   own entry; path-style (the default with setEndpoint()) sends to the endpoint's host.
+     *   connection (false, with getLastError() naming the host:port). The one host that needs no
+     *   entry is the setEndpoint() host:port when it is a literal IP address ("http://10.0.0.5:9000"):
+     *   no DNS is involved (resolvePublicUrl() returns no entry for one). Any OTHER literal
+     *   address is refused like an unpinned name. Mind the addressing style: virtual-host style
+     *   sends to "<bucket>.<host>", which needs its own entry; path-style (the default with
+     *   setEndpoint()) sends to the endpoint's host.
      * - the connection is made by cURL with CURLOPT_RESOLVE, and only by cURL: Guzzle's PHP-stream
      *   handler (which it picks for streamed responses, and when ext-curl is missing) cannot pin
      *   and is never used. Without ext-curl, every method returns false. download()'s
      *   "DOWNLOAD_STREAM" mode therefore receives the whole object before relaying it (into
      *   php://temp, which spills to disk; bound it with $maxBytes).
+     * - what a request carries in its own '@http' options (an $options['@http'] of upload(),
+     *   copy() …) cannot loosen this: its 'curl' options are DISCARDED (only the pinned
+     *   CURLOPT_RESOLVE and setTimeouts()' low-speed limit are set), and so is a 'handler', which
+     *   would replace the whole cURL stack; the timeouts of setTimeouts() win over its own.
      * - no proxy is used, not even one named by the environment (http_proxy, https_proxy …): a
      *   proxy would resolve the host itself.
      * - no redirect is followed and a 3xx answer is an error, as with setFollowRedirects(false).
      * TLS verification stays as the SDK sets it (on): the certificate is checked against the HOST
-     * NAME, so a pinned https connection still proves it reached that host.
+     * NAME, so a pinned https connection still proves it reached that host. S3 Express One Zone,
+     * whose session credentials the SDK would fetch through a client of its own, is off (see
+     * validateBucketName()).
      *
-     * Pass null to unpin (the state after reset()). An EMPTY array is not "unpinned": it pins
-     * nothing, so only literal-address hosts are reached — which is what resolvePublicUrl()'s
-     * [] for a literal-address URL means. Discards any cached S3 client.
+     * Pass null to unpin (the state after reset()). An EMPTY array is not "unpinned": it pins no
+     * name, so only a literal-address endpoint is reached — which is what resolvePublicUrl()'s []
+     * for a literal-address URL means. Discards any cached S3 client.
      *
      * @param array|null $resolve CURLOPT_RESOLVE entries (list of strings), or null to unpin.
      *
@@ -785,11 +836,14 @@ class S3Storage
      * Every request goes through it, whatever its per-command '@http' options say:
      * - 'allow_redirects' is forced to false, and a 3xx response other than 304 is turned into a
      *   rejection (the SDK would otherwise read it as an empty, successful Result);
-     * - when pinned: a request whose host:port is not pinned (and is not a literal address) is
-     *   rejected before connecting, the pinned entries are set as CURLOPT_RESOLVE (over any the
-     *   request carried), the proxy is disabled ('' also overrides the environment's), and the
-     *   transport is cURL only (the multi handler, with the single-request handler for
-     *   synchronous calls): no PHP-stream handler, which would resolve the host through DNS.
+     * - the setTimeouts() bounds are forced over the request's own;
+     * - when pinned: a request whose host:port is not pinned is rejected before connecting — a
+     *   literal address only passes when it is the setEndpoint() host:port; the request's 'curl'
+     *   options are REPLACED by the pinned CURLOPT_RESOLVE entries (plus the low-speed limit), and
+     *   its 'handler' is dropped (Guzzle would send through it instead of this stack); the proxy
+     *   is disabled ('' also overrides the environment's); and the transport is cURL only (the
+     *   multi handler, with the single-request handler for synchronous calls): no PHP-stream
+     *   handler, which would resolve the host through DNS.
      *
      * A rejection is the array the SDK expects from an HTTP handler, with no response, so the SDK
      * raises an AwsException that the calling method reports in getLastError().
@@ -801,6 +855,22 @@ class S3Storage
         $pins = self::$pinnedAddresses;
         if ($pins === null && self::$followRedirects) {
             return null;
+        }
+
+        $timeouts = self::timeoutOptions();
+        $lowSpeedCurl = $timeouts['curl'] ?? [];
+        unset($timeouts['curl']);
+
+        // The setEndpoint() host:port when it is a literal address: the one host a pinned
+        // connection reaches without an entry. Canonical form, so "[::1]" and "[0:0::1]" agree.
+        $endpointLiteral = null;
+        if (self::$endpoint !== null) {
+            $parts = parse_url(self::$endpoint);
+            $endpointHost = trim(strtolower((string) ($parts['host'] ?? '')), '[]');
+            if (filter_var($endpointHost, FILTER_VALIDATE_IP) !== false) {
+                $endpointPort = $parts['port'] ?? (strtolower((string) ($parts['scheme'] ?? '')) === 'https' ? 443 : 80);
+                $endpointLiteral = inet_ntop((string) inet_pton($endpointHost)) . ':' . $endpointPort;
+            }
         }
 
         if ($pins === null) {
@@ -830,20 +900,29 @@ class S3Storage
             'response'         => null,
         ]);
 
-        return static function (\Psr\Http\Message\RequestInterface $request, array $options = []) use ($inner, $pins, $pinned, $reject): \GuzzleHttp\Promise\PromiseInterface {
+        return static function (\Psr\Http\Message\RequestInterface $request, array $options = []) use ($inner, $pins, $pinned, $endpointLiteral, $timeouts, $lowSpeedCurl, $reject): \GuzzleHttp\Promise\PromiseInterface {
             $options['allow_redirects'] = false;
+            $options = $timeouts + $options;
 
             if ($pins !== null) {
                 $uri = $request->getUri();
                 $host = strtolower($uri->getHost());
                 $port = $uri->getPort() ?? (strtolower($uri->getScheme()) === 'https' ? 443 : 80);
-                $literal = filter_var(trim($host, '[]'), FILTER_VALIDATE_IP) !== false;
-                if (!$literal && !isset($pinned[$host . ':' . $port])) {
-                    return $reject("Refused: the connection is pinned (setPinnedAddresses()) and '{$host}:{$port}' has no pinned address; nothing was sent.");
+                $bare = trim($host, '[]');
+                $allowed = filter_var($bare, FILTER_VALIDATE_IP) !== false
+                    ? $endpointLiteral !== null && inet_ntop((string) inet_pton($bare)) . ':' . $port === $endpointLiteral
+                    : isset($pinned[$host . ':' . $port]);
+                if (!$allowed) {
+                    $shown = addcslashes($host, "\0..\37\177");
+                    return $reject("Refused: the connection is pinned (setPinnedAddresses()) and '{$shown}:{$port}' has no pinned address; nothing was sent.");
                 }
 
-                $options['curl'] = [CURLOPT_RESOLVE => $pins] + ($options['curl'] ?? []);
+                // Only what pins the connection: nothing the request carried may loosen it.
+                $options['curl'] = [CURLOPT_RESOLVE => $pins] + $lowSpeedCurl;
+                unset($options['handler']);
                 $options['proxy'] = '';
+            } elseif ($lowSpeedCurl !== []) {
+                $options['curl'] = $lowSpeedCurl + ($options['curl'] ?? []);
             }
 
             return $inner($request, $options)->then(
@@ -897,6 +976,201 @@ class S3Storage
     public static function getMultipartThreshold(): int
     {
         return self::$multipartThreshold ?? self::PUT_OBJECT_MAX_BYTES;
+    }
+
+    /**
+     * Bounds the time of every HTTP request the S3 client sends, so an endpoint that stalls (or
+     * drips one byte at a time) cannot hold the process. By default there is none: Guzzle gives
+     * cURL its own 300-second connect timeout and no total one. Each bound is opt-in; null
+     * leaves it unset (the state after reset()):
+     *
+     * - $connectSeconds (1 to 300): the longest wait for the connection (TCP and TLS).
+     * - $totalSeconds (1 to 86400): the longest a whole request may take, body included. It is
+     *   PER REQUEST: each part of a multipart upload is a request of its own, and so is each page
+     *   of a listing. Size it for the largest object you transfer: a total bound that a large
+     *   download cannot meet makes it fail every time.
+     * - $lowSpeed (['bytes' => int >= 1, 'seconds' => 1 to 3600]): the request is aborted when
+     *   it moves fewer than 'bytes' bytes per second, on average, for 'seconds' seconds — the
+     *   bound for large transfers, which a total timeout cannot give without cutting them short.
+     *   cURL's CURLOPT_LOW_SPEED_LIMIT / CURLOPT_LOW_SPEED_TIME, so it needs ext-curl (refused
+     *   without it).
+     *
+     * They are set on every request, through the client's default options and, when the
+     * connection is pinned or redirects are off, forced over a request's own. The SDK RETRIES a
+     * request that timed out (3 attempts in its default mode), so the worst case is about three
+     * times the bound plus the back-off between attempts.
+     *
+     * Through Guzzle's PHP-stream handler — download()'s "DOWNLOAD_STREAM" mode when the connection
+     * is not pinned, and every request without ext-curl — the total and low-speed bounds also
+     * limit each read (no read waits longer than the smaller of the two), and the DOWNLOAD_STREAM
+     * relay itself stops once the total time is over or the rate falls below the low-speed bound.
+     *
+     * Discards any cached S3 client: the options are baked in at construction.
+     *
+     * @param int|null   $connectSeconds Connect timeout, or null for none.
+     * @param int|null   $totalSeconds   Total time of one request, or null for none.
+     * @param array|null $lowSpeed       ['bytes' => int, 'seconds' => int], or null for none.
+     *
+     * @return bool True when set; false on a value out of range or a malformed $lowSpeed
+     *              (getLastError() set, the previous bounds kept).
+     */
+    public static function setTimeouts(?int $connectSeconds, ?int $totalSeconds, ?array $lowSpeed = null): bool
+    {
+        if ($connectSeconds !== null && ($connectSeconds < 1 || $connectSeconds > 300)) {
+            self::$lastError = "[AWS S3] setTimeouts(): The connect timeout must be from 1 to 300 seconds, or null for none; got {$connectSeconds}.";
+            return false;
+        }
+        if ($totalSeconds !== null && ($totalSeconds < 1 || $totalSeconds > 86400)) {
+            self::$lastError = "[AWS S3] setTimeouts(): The total timeout must be from 1 to 86400 seconds, or null for none; got {$totalSeconds}.";
+            return false;
+        }
+        if ($lowSpeed !== null) {
+            $keys = array_keys($lowSpeed);
+            sort($keys);
+            if ($keys !== ['bytes', 'seconds'] || !is_int($lowSpeed['bytes']) || !is_int($lowSpeed['seconds'])
+                || $lowSpeed['bytes'] < 1 || $lowSpeed['seconds'] < 1 || $lowSpeed['seconds'] > 3600
+            ) {
+                self::$lastError = "[AWS S3] setTimeouts(): The low-speed bound must be ['bytes' => int of 1 or more, 'seconds' => int from 1 to 3600], or null for none.";
+                return false;
+            }
+            if (!extension_loaded('curl')) {
+                self::$lastError = '[AWS S3] setTimeouts(): The low-speed bound is a cURL option and needs ext-curl.';
+                return false;
+            }
+            $lowSpeed = ['bytes' => $lowSpeed['bytes'], 'seconds' => $lowSpeed['seconds']];
+        }
+
+        self::$connectTimeout = $connectSeconds;
+        self::$totalTimeout = $totalSeconds;
+        self::$lowSpeed = $lowSpeed;
+        self::$client = null;
+        return true;
+    }
+
+    /**
+     * The bounds set with setTimeouts().
+     *
+     * @return array{connect: ?int, total: ?int, lowSpeed: ?array{bytes: int, seconds: int}}
+     */
+    public static function getTimeouts(): array
+    {
+        return ['connect' => self::$connectTimeout, 'total' => self::$totalTimeout, 'lowSpeed' => self::$lowSpeed];
+    }
+
+    /**
+     * The setTimeouts() bounds as Guzzle request options: 'connect_timeout', 'timeout',
+     * 'read_timeout' (the PHP-stream handler's bound on one read: the smaller of the total and the
+     * low-speed time) and 'curl' (the low-speed limit). [] when none is set.
+     */
+    private static function timeoutOptions(): array
+    {
+        $options = [];
+        if (self::$connectTimeout !== null) {
+            $options['connect_timeout'] = self::$connectTimeout;
+        }
+        if (self::$totalTimeout !== null) {
+            $options['timeout'] = self::$totalTimeout;
+        }
+
+        $read = self::$totalTimeout;
+        if (self::$lowSpeed !== null) {
+            $options['curl'] = [
+                CURLOPT_LOW_SPEED_LIMIT => self::$lowSpeed['bytes'],
+                CURLOPT_LOW_SPEED_TIME  => self::$lowSpeed['seconds'],
+            ];
+            $read = $read === null ? self::$lowSpeed['seconds'] : min($read, self::$lowSpeed['seconds']);
+        }
+        if ($read !== null) {
+            $options['read_timeout'] = $read;
+        }
+
+        return $options;
+    }
+
+    /**
+     * Caps the pages one listing call follows: list(), delete($recursive = true) and
+     * deleteAllVersions(). A service that keeps answering "truncated" with a new marker would
+     * otherwise keep the loop going for ever. Past the cap the call stops and returns false, with
+     * getLastError() saying so — never a partial result presented as complete. (delete() and
+     * deleteAllVersions() have deleted what they listed by then; call them again to go on.)
+     *
+     * Independently of the cap, every listing fails closed as soon as it stops moving forward: a
+     * continuation marker it already followed, or keys that do not ascend (S3 lists in ascending
+     * UTF-8 binary order). listUploadedParts() needs no cap: its markers must ascend and S3 has
+     * at most 10,000 parts.
+     *
+     * @param int|null $pages 1 or more; null for the default, 100,000 pages (100 million keys at
+     *                        S3's 1000 per page).
+     *
+     * @return bool True when set; false below 1 (getLastError() set, the previous cap kept).
+     */
+    public static function setMaxListPages(?int $pages): bool
+    {
+        if ($pages !== null && $pages < 1) {
+            self::$lastError = "[AWS S3] setMaxListPages(): The page cap must be 1 or more, or null for the default (" . self::DEFAULT_MAX_LIST_PAGES . "); got {$pages}.";
+            return false;
+        }
+
+        self::$maxListPages = $pages;
+        return true;
+    }
+
+    /**
+     * The most pages one listing call follows (see setMaxListPages()).
+     *
+     * @return int Pages (default 100,000).
+     */
+    public static function getMaxListPages(): int
+    {
+        return self::$maxListPages ?? self::DEFAULT_MAX_LIST_PAGES;
+    }
+
+    /**
+     * Decides whether a listing loop may ask for its next page, given the page it just received
+     * (see setMaxListPages()).
+     *
+     * @param string               $method  Calling method, for the message.
+     * @param string               $what    What is listed, for the message ("prefix 'x' in bucket 'y'").
+     * @param int                  $pages   Pages received so far, this one included.
+     * @param string               $marker  The marker the next page would be asked with.
+     * @param array<string, true>  $markers The markers already followed; $marker is added.
+     *
+     * @return string|null Null to go on; the getLastError() text when the loop must stop.
+     */
+    private static function listingCannotContinue(string $method, string $what, int $pages, string $marker, array &$markers): ?string
+    {
+        if (isset($markers[$marker])) {
+            return "[AWS S3] {$method}(): The listing of {$what} came back to a marker it had already followed; refusing to loop.";
+        }
+        if ($pages >= self::getMaxListPages()) {
+            return "[AWS S3] {$method}(): The listing of {$what} is still truncated after {$pages} pages, the cap of setMaxListPages(); stopped.";
+        }
+        $markers[$marker] = true;
+
+        return null;
+    }
+
+    /**
+     * Whether the keys of one ListObjectsV2 page are all strings under $prefix, each after the one
+     * before it ($lastKey: the last key of the earlier pages, updated here). S3 lists keys in
+     * ascending UTF-8 binary order, so a page that breaks it is a listing going in circles — or
+     * one that would make delete() remove keys outside the prefix it was given.
+     *
+     * @param iterable    $objects The page's Contents.
+     * @param string      $prefix  The listed prefix.
+     * @param string|null $lastKey The last key seen so far; null before the first.
+     */
+    private static function listedKeysMoveForward(iterable $objects, string $prefix, ?string &$lastKey): bool
+    {
+        foreach ($objects as $object) {
+            $key = $object['Key'] ?? null;
+            if (!is_string($key) || !str_starts_with($key, $prefix) || ($lastKey !== null && strcmp($key, $lastKey) <= 0)) {
+                return false;
+            }
+            $lastKey = $key;
+        }
+
+        return true;
     }
 
     /**
@@ -1219,6 +1493,9 @@ class S3Storage
      * - Only lowercase letters, numbers, dot (.) and hyphen (-).
      * - Must begin and end with a letter or number, and must not contain "..".
      * - Must not be in IPv4 format (e.g. 192.168.0.1).
+     * - Must not end in "--x-s3" or "--xa-s3": S3 Express One Zone directory buckets (and their
+     *   access points) are not supported (see validateBucketName()). Every method holds a
+     *   per-call $bucket to the same rules.
      *
      * @param string|null $bucket Bucket name to be configured as default.
      *
@@ -1293,6 +1570,17 @@ class S3Storage
         // Must not be an IPv4 address (e.g. 192.168.0.1)
         if (preg_match('/^\d{1,3}(\.\d{1,3}){3}$/', $bucket)) {
             return "The bucket name '{$bucket}' must not be in the format of an IP address.";
+        }
+
+        // S3 Express One Zone (directory buckets and their access points): the SDK switches the
+        // request to S3 Express signing for these names, whose session credentials it fetches
+        // through a client of its own — with no endpoint, pin or timeout of this class, the
+        // host's own AWS credentials, the environment's proxies and redirects followed. Not
+        // supported here; clientConfig() turns that session auth off as well.
+        foreach (self::S3_EXPRESS_SUFFIXES as $suffix) {
+            if (str_ends_with($bucket, $suffix)) {
+                return "The bucket name '{$shown}' ends in '{$suffix}', which names an S3 Express One Zone directory bucket (or one of its access points); directory buckets are not supported.";
+            }
         }
 
         return null;
@@ -1493,8 +1781,15 @@ class S3Storage
      * Also used by isR2Endpoint() to learn, without credentials, which endpoint such a client
      * would get from the SDK.
      *
-     * @return array The SDK configuration: version, region, the resolved addressing style and,
-     *               when one is set, the setEndpoint() value.
+     * S3 Express session authentication is always off: for a directory-bucket name the SDK would
+     * otherwise fetch session credentials through a client of its own (S3ExpressIdentityProvider)
+     * — built with no endpoint, no pin and no timeout, signing with the host's own AWS credentials
+     * (instance metadata included), through the environment's proxies and following redirects —
+     * even while presigning. validateBucketName() refuses those names as well.
+     *
+     * @return array The SDK configuration: version, region, the resolved addressing style, S3
+     *               Express session auth off, the setTimeouts() bounds as default request options
+     *               ('http') when any is set and, when one is set, the setEndpoint() value.
      */
     private static function clientConfig(): array
     {
@@ -1504,11 +1799,17 @@ class S3Storage
             // Always explicit: the SDK's own default is virtual-host style, and stating
             // the resolved value keeps the built client's addressing inspectable.
             'use_path_style_endpoint' => self::getUsePathStyleEndpoint(),
+            'disable_express_session_auth' => true,
         ];
 
         $endpoint = self::getEndpoint();
         if ($endpoint !== null) {
             $config['endpoint'] = $endpoint;
+        }
+
+        $timeouts = self::timeoutOptions();
+        if ($timeouts !== []) {
+            $config['http'] = $timeouts;
         }
 
         return $config;
@@ -1753,7 +2054,9 @@ class S3Storage
      *
      * Return conventions:
      * - S3 disabled (no‑op): returns true (without sending anything).
-     * - Real success: returns the ObjectURL (string) of the object, or true if the SDK does not return the URL.
+     * - Real success: returns the URL of the object (string), or true if the SDK does not return one. It is
+     *   built by the SDK — from the request it sent (PutObject's ObjectURL), or from the endpoint, bucket and
+     *   key (S3Client::getObjectUrl(), for a multipart upload) — never text the server answered.
      * - Real failure (AWS/IO or local validation): returns false and populates getLastError().
      *
      * @param string $key       Object key in S3 (must have an extension).
@@ -1858,7 +2161,7 @@ class S3Storage
      * @param array    $options     upload()'s $options (reserved keys already refused).
      * @param string   $contentType Detected Content-Type ($options['ContentType'] wins).
      *
-     * @return string|bool The ObjectURL, or true when the service gave none; true when the object
+     * @return string|bool The object URL (S3Client::getObjectUrl(), never the server's Location); true when the object
      *                     exists and $overwrite is false; false on error (lastError set).
      */
     private static function uploadMultipart(
@@ -1895,11 +2198,11 @@ class S3Storage
                     }
                 },
             ]);
-            $result = $uploader->upload();
+            $uploader->upload();
 
-            // ObjectURL is the decoded Location of the completion; '' when the service sent none.
-            $url = $result['ObjectURL'] ?? null;
-            return is_string($url) && $url !== '' ? $url : true;
+            // Built by the SDK from the endpoint, bucket and key, as the single PutObject's
+            // ObjectURL is — never the completion's <Location>, which is the server's own text.
+            return $client->getObjectUrl($bucket, $key);
         } catch (\Throwable $e) {
             $aws = $e instanceof AwsException ? $e : ($e->getPrevious() instanceof AwsException ? $e->getPrevious() : null);
             $uploadId = $uploader?->getState()->getId()['UploadId'] ?? null;
@@ -1912,7 +2215,7 @@ class S3Storage
                 return true;
             }
 
-            $detail = $aws !== null ? self::awsErrorMessage($aws) : trim((string) preg_replace('/\s+/', ' ', $e->getMessage()));
+            $detail = $aws !== null ? self::awsErrorMessage($aws) : self::oneLine($e->getMessage());
             self::$lastError = "[AWS S3] upload(): Error uploading '{$key}' to bucket '{$bucket}' (multipart upload): {$detail}" . $cleanup;
             return false;
         }
@@ -1932,7 +2235,7 @@ class S3Storage
                 return " The incomplete upload '{$uploadId}' could NOT be aborted (" . self::awsErrorMessage($e) . '); remove it with abortMultipartUpload() or a lifecycle rule.';
             }
         } catch (\Throwable $e) {
-            return " The incomplete upload '{$uploadId}' could NOT be aborted (" . $e->getMessage() . '); remove it with abortMultipartUpload() or a lifecycle rule.';
+            return " The incomplete upload '{$uploadId}' could NOT be aborted (" . self::oneLine($e->getMessage()) . '); remove it with abortMultipartUpload() or a lifecycle rule.';
         }
 
         return ' The incomplete upload was aborted; no part of it is left stored.';
@@ -2140,6 +2443,9 @@ class S3Storage
      *     then the call returns false and getLastError() gives the number of keys left behind
      *     and the first failure. It used to return true with those objects still in place.
      *   - Not atomic: on false, some objects may already be gone.
+     *   - Stops with false on a listing that does not move forward — a key outside the prefix or
+     *     not after the previous one (checked before that page is deleted), a continuation token
+     *     already followed — and after getMaxListPages() pages (see setMaxListPages()).
      *
      * Rules:
      * - In no‑op mode, returns true without calling S3.
@@ -2188,6 +2494,9 @@ class S3Storage
                 $failed = 0;
                 $firstFailure = null;
                 $continuation = null;
+                $pages = 0;
+                $markers = [];
+                $lastKey = null;
 
                 do {
                     $listArgs = ['Bucket' => $bucket, 'Prefix' => $key];
@@ -2195,6 +2504,13 @@ class S3Storage
                         $listArgs['ContinuationToken'] = $continuation;
                     }
                     $page = $client->listObjectsV2($listArgs);
+                    $pages++;
+
+                    // Before deleting anything of the page: only keys under the prefix, moving forward.
+                    if (!self::listedKeysMoveForward($page['Contents'] ?? [], $key, $lastKey)) {
+                        self::$lastError = "[AWS S3] delete(): The listing of prefix '{$key}' in bucket '{$bucket}' returned a key outside the prefix or not after the previous one (S3 lists in ascending order); stopped after deleting {$deleted} object(s).";
+                        return false;
+                    }
 
                     $keys = [];
                     foreach ($page['Contents'] ?? [] as $object) {
@@ -2225,19 +2541,25 @@ class S3Storage
                             self::$lastError = "[AWS S3] delete(): Listing of prefix '{$key}' in bucket '{$bucket}' is truncated but carries no continuation token; stopped after deleting {$deleted} object(s).";
                             return false;
                         }
+                        $stop = self::listingCannotContinue('delete', "prefix '{$key}' in bucket '{$bucket}'", $pages, (string) $continuation, $markers);
+                        if ($stop !== null) {
+                            self::$lastError = "{$stop} {$deleted} object(s) were deleted.";
+                            return false;
+                        }
                     }
                 } while ($continuation !== null);
 
                 if ($failed > 0) {
+                    // The failure fields are the service's text: escaped, getLastError() goes to logs.
                     self::$lastError = sprintf(
                         "[AWS S3] delete(): %d object(s) under prefix '%s' in bucket '%s' could NOT be deleted (%d were); first failure: '%s' — %s: %s",
                         $failed,
                         $key,
                         $bucket,
                         $deleted,
-                        (string) ($firstFailure['Key'] ?? '?'),
-                        (string) ($firstFailure['Code'] ?? '?'),
-                        (string) ($firstFailure['Message'] ?? '')
+                        addcslashes((string) ($firstFailure['Key'] ?? '?'), "\0..\37\177"),
+                        addcslashes((string) ($firstFailure['Code'] ?? '?'), "\0..\37\177"),
+                        addcslashes((string) ($firstFailure['Message'] ?? ''), "\0..\37\177")
                     );
                     return false;
                 }
@@ -2272,7 +2594,8 @@ class S3Storage
      *   ascending order and $key comes before every longer key that starts with it, so a page
      *   whose NextKeyMarker is another key means none of $key's versions are left to list. Each
      *   page's versions are removed with DeleteObjects (VersionId per entry, at most 1000 per
-     *   request).
+     *   request). A version marker already followed, and more than getMaxListPages() pages (see
+     *   setMaxListPages()), stop it with false.
      * - Versions that S3 refuses to delete (Object Lock retention or legal hold, MFA delete,
      *   AccessDenied) are counted: the rest are still deleted, then the call returns false and
      *   getLastError() gives the number left and the first refusal. Not atomic.
@@ -2307,6 +2630,8 @@ class S3Storage
             $failed = 0;
             $firstFailure = null;
             $versionMarker = null;
+            $pages = 0;
+            $markers = [];
 
             do {
                 $args = ['Bucket' => $bucket, 'Prefix' => $key];
@@ -2315,6 +2640,7 @@ class S3Storage
                     $args['VersionIdMarker'] = $versionMarker;
                 }
                 $page = $client->listObjectVersions($args);
+                $pages++;
 
                 $batch = [];
                 foreach (['Versions', 'DeleteMarkers'] as $list) {
@@ -2356,21 +2682,27 @@ class S3Storage
                             self::$lastError = "[AWS S3] deleteAllVersions(): The version listing of '{$key}' in bucket '{$bucket}' is truncated but cannot be continued; stopped after deleting {$deleted} version(s).";
                             return false;
                         }
+                        $stop = self::listingCannotContinue('deleteAllVersions', "the versions of '{$key}' in bucket '{$bucket}'", $pages, $nextVersion, $markers);
+                        if ($stop !== null) {
+                            self::$lastError = "{$stop} {$deleted} version(s) were deleted.";
+                            return false;
+                        }
                         $versionMarker = $nextVersion;
                     }
                 }
             } while ($versionMarker !== null);
 
             if ($failed > 0) {
+                // The failure fields are the service's text: escaped, getLastError() goes to logs.
                 self::$lastError = sprintf(
                     "[AWS S3] deleteAllVersions(): %d version(s) of '%s' in bucket '%s' could NOT be deleted (%d were); first failure: version '%s' — %s: %s",
                     $failed,
                     $key,
                     $bucket,
                     $deleted,
-                    (string) ($firstFailure['VersionId'] ?? '?'),
-                    (string) ($firstFailure['Code'] ?? '?'),
-                    (string) ($firstFailure['Message'] ?? '')
+                    addcslashes((string) ($firstFailure['VersionId'] ?? '?'), "\0..\37\177"),
+                    addcslashes((string) ($firstFailure['Code'] ?? '?'), "\0..\37\177"),
+                    addcslashes((string) ($firstFailure['Message'] ?? ''), "\0..\37\177")
                 );
                 return false;
             }
@@ -2658,6 +2990,7 @@ class S3Storage
             // Retrieve object in memory. With a limit, into php://temp (as the HTTP layer would use)
             // behind the byte limit; a streamed response never writes into it, and the relay
             // below counts instead.
+            $requestStarted = microtime(true);
             if ($maxBytes !== null) {
                 $sink = self::downloadSink(\GuzzleHttp\Psr7\Utils::tryFopen('php://temp', 'w+'), $maxBytes);
                 $res = self::getObjectLimited($client, $args, $sink);
@@ -2717,13 +3050,34 @@ class S3Storage
                     flush();
 
                     // Stream in blocks; with a limit, the chunk that would cross it is not sent.
+                    // The body arrives while this loop reads it, so the setTimeouts() bounds are
+                    // enforced here too (a read itself waits at most 'read_timeout').
                     $chunkSize = $mbStream * 1024 * 1024;
                     $sent = 0;
+                    $windowStarted = microtime(true);
+                    $windowBytes = 0;
                     while (!$body->eof()) {
                         $chunk = $body->read($chunkSize);
+                        $stopped = null;
+                        $now = microtime(true);
                         if ($maxBytes !== null && strlen($chunk) > $maxBytes - $sent) {
+                            $stopped = "is larger than the limit of {$maxBytes} bytes";
+                        } elseif (self::$totalTimeout !== null && $now - $requestStarted > self::$totalTimeout) {
+                            $stopped = 'took longer than the total timeout of ' . self::$totalTimeout . ' s (setTimeouts())';
+                        } else {
+                            $windowBytes += strlen($chunk);
+                            $window = $now - $windowStarted;
+                            if (self::$lowSpeed !== null && $window >= self::$lowSpeed['seconds']) {
+                                if ($windowBytes < self::$lowSpeed['bytes'] * $window) {
+                                    $stopped = 'arrived slower than ' . self::$lowSpeed['bytes'] . ' bytes/s for ' . self::$lowSpeed['seconds'] . ' s (setTimeouts())';
+                                }
+                                $windowStarted = $now;
+                                $windowBytes = 0;
+                            }
+                        }
+                        if ($stopped !== null) {
                             $body->close();
-                            self::$lastError = "[AWS S3] download(): The object '{$key}' in bucket '{$bucket}' is larger than the limit of {$maxBytes} bytes; the relay stopped after {$sent} bytes, so the client received a truncated download.";
+                            self::$lastError = "[AWS S3] download(): The object '{$key}' in bucket '{$bucket}' {$stopped}; the relay stopped after {$sent} bytes, so the client received a truncated download.";
                             return false;
                         }
                         $sent += strlen($chunk);
@@ -3033,6 +3387,9 @@ class S3Storage
      * - S3 disabled (no‑op): returns [].
      * - Success: returns an array of items with (key, name, size, last_modified, mime?).
      * - Real failure (AWS/IO): returns false and populates getLastError().
+     * - A listing that does not move forward — a key outside the prefix or not after the previous
+     *   one, a continuation token already followed — or that is still truncated after
+     *   getMaxListPages() pages (see setMaxListPages()) returns false: never a partial list.
      *
      * @param string $prefix   Prefix to filter objects (e.g. 'stock_adjustments/'), matched
      *                         verbatim: '/stock_adjustments/' only matches keys that really
@@ -3060,6 +3417,9 @@ class S3Storage
         try {
             $files = [];
             $continuation = null;
+            $pages = 0;
+            $markers = [];
+            $lastKey = null;
             do {
                 $args = ['Bucket' => $bucket, 'Prefix' => $prefix];
                 if (!empty($continuation)) {
@@ -3067,6 +3427,11 @@ class S3Storage
                 }
 
                 $result = $client->listObjectsV2($args);
+                $pages++;
+                if (!self::listedKeysMoveForward($result['Contents'] ?? [], $prefix, $lastKey)) {
+                    self::$lastError = "[AWS S3] list(): The listing of bucket '{$bucket}', prefix '{$prefix}' returned a key outside the prefix or not after the previous one (S3 lists in ascending order); refusing to return it.";
+                    return false;
+                }
                 if (!empty($result['Contents'])) {
                     foreach ($result['Contents'] as $object) {
                         $head = $withMeta ? self::getHead($object['Key'], $bucket) : [];
@@ -3088,6 +3453,11 @@ class S3Storage
                     // and delete($recursive) acted on it.
                     if (empty($continuation)) {
                         self::$lastError = "[AWS S3] list(): Listing of bucket '{$bucket}', prefix '{$prefix}' is truncated but carries no continuation token; refusing to return a partial list as complete.";
+                        return false;
+                    }
+                    $stop = self::listingCannotContinue('list', "bucket '{$bucket}', prefix '{$prefix}'", $pages, (string) $continuation, $markers);
+                    if ($stop !== null) {
+                        self::$lastError = "{$stop} Refusing to return a partial list as complete.";
                         return false;
                     }
                 }
@@ -3483,7 +3853,8 @@ class S3Storage
     /**
      * The parts of a multipart upload that S3 already holds, to resume an interrupted upload:
      * upload the missing part numbers, then complete with the whole list. Follows the listing
-     * page by page (S3 returns at most 1000 parts per page).
+     * page by page (S3 returns at most 1000 parts per page); each page's NextPartNumberMarker must
+     * be above the previous one and below 10000, S3's last part number, so the loop always ends.
      *
      * Each item has S3's own names, so the list can go straight to completeMultipartUpload():
      * 'PartNumber' (int), 'ETag' (string, quoted as S3 returns it), 'Size' (int, bytes) and
@@ -3541,8 +3912,10 @@ class S3Storage
                 $marker = null;
                 if (!empty($page['IsTruncated'])) {
                     $next = $page['NextPartNumberMarker'] ?? null;
-                    // A marker that does not move forward would loop for ever.
-                    if (empty($next) || ($previous !== null && (int) $next <= (int) $previous)) {
+                    // A marker that does not move forward would loop for ever; one at the last part
+                    // number or beyond leaves no part to list. So at most 9,999 pages are followed.
+                    $next = filter_var($next, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => self::MAX_PART_NUMBER - 1]]);
+                    if ($next === false || ($previous !== null && $next <= (int) $previous)) {
                         self::$lastError = "[AWS S3] listUploadedParts(): The part listing of '{$key}' in bucket '{$bucket}' is truncated but cannot be continued; refusing to return a partial list as complete.";
                         return false;
                     }
@@ -4042,7 +4415,16 @@ class S3Storage
             $message = $e->getPrevious()?->getMessage() ?? $e->getMessage();
         }
 
-        return trim((string) preg_replace('/\s+/', ' ', (string) $message));
+        return self::oneLine((string) $message);
+    }
+
+    /**
+     * Text that came from outside (a service's message), made safe for one log line: runs of
+     * whitespace become one space, and every other control byte is escaped ("\033", "\000" …).
+     */
+    private static function oneLine(string $text): string
+    {
+        return addcslashes(trim((string) preg_replace('/\s+/', ' ', $text)), "\0..\37\177");
     }
 
     /**

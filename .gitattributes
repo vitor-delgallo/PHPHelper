@@ -1,2 +1,7 @@
 # Test fixtures are compared byte for byte (golden files): no line-ending conversion.
 /tests/fixtures/** binary
+
+# Not part of the package an application installs (Composer's dist archives honour this).
+/tests export-ignore
+/phpunit.xml export-ignore
+/.gitattributes export-ignore

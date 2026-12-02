@@ -3293,6 +3293,21 @@ final class S3StorageTest extends TestCase
     /** upload()'s part size. */
     private const PART_BYTES = 8388608;
 
+    /** The URL the SDK builds for 'big.bin' in the test bucket (getObjectUrl()). */
+    private const BIG_BIN_URL = 'https://' . self::TEST_BUCKET . '.s3.amazonaws.com/big.bin';
+
+    /** The completion's <Location> is the server's text: never what upload() returns. */
+    public function testAMultipartUploadReturnsTheUrlTheSdkBuildsNeverTheServersLocation(): void
+    {
+        $this->assertTrue(S3Storage::setMultipartThreshold(self::FIVE_MIB));
+        $this->installMockS3([
+            new Result(['UploadId' => 'MPU-1']), self::uploadPartResult(),
+            new Result(['Location' => "javascript:alert(1)//\r\nX-Injected: 1"]),
+        ]);
+
+        $this->assertSame(self::BIG_BIN_URL, S3Storage::upload('big.bin', $this->bigTempFile(self::FIVE_MIB + 1)));
+    }
+
     /** A temp file of $bytes deterministic bytes; no two 64 KiB blocks of it are equal. */
     private function bigTempFile(int $bytes): string
     {
@@ -3351,7 +3366,7 @@ final class S3StorageTest extends TestCase
         $this->assertIsString(S3Storage::upload('big.bin', $this->bigTempFile(self::FIVE_MIB)));
         $this->assertSame(['PutObject'], $this->awsCommands);
 
-        $this->assertSame('https://x/big.bin', S3Storage::upload('big.bin', $this->bigTempFile(self::FIVE_MIB + 1)));
+        $this->assertSame(self::BIG_BIN_URL, S3Storage::upload('big.bin', $this->bigTempFile(self::FIVE_MIB + 1)));
         $this->assertSame(['PutObject', 'CreateMultipartUpload', 'UploadPart', 'CompleteMultipartUpload'], $this->awsCommands);
     }
 
@@ -3411,7 +3426,7 @@ final class S3StorageTest extends TestCase
         $this->assertTrue(S3Storage::setMultipartThreshold(self::FIVE_MIB));
         $this->installMockS3([new Result(['UploadId' => 'MPU-1']), self::uploadPartResult(), new Result(['Location' => 'https://x/big.bin'])]);
 
-        $this->assertSame('https://x/big.bin', S3Storage::upload('big.bin', $this->bigTempFile(self::FIVE_MIB + 1), false));
+        $this->assertSame(self::BIG_BIN_URL, S3Storage::upload('big.bin', $this->bigTempFile(self::FIVE_MIB + 1), false));
 
         $this->assertSame('*', $this->awsRequests['CompleteMultipartUpload'][0]->getHeaderLine('If-None-Match'));
         $this->assertFalse($this->awsRequests['CreateMultipartUpload'][0]->hasHeader('If-None-Match'));
@@ -3515,7 +3530,7 @@ final class S3StorageTest extends TestCase
         $this->assertTrue(S3Storage::setMultipartThreshold(self::FIVE_MIB));
         $this->installMockS3([new Result(['UploadId' => 'MPU-1']), static fn ($cmd, $req) => new Result(['ETag' => '"e1"']), new Result([])]);
 
-        $this->assertTrue(S3Storage::upload('big.bin', $this->bigTempFile(self::FIVE_MIB + 1), true, ['ChecksumAlgorithm' => 'CRC32', 'ChecksumType' => 'FULL_OBJECT']));
+        $this->assertSame(self::BIG_BIN_URL, S3Storage::upload('big.bin', $this->bigTempFile(self::FIVE_MIB + 1), true, ['ChecksumAlgorithm' => 'CRC32', 'ChecksumType' => 'FULL_OBJECT']));
 
         $create = $this->awsRequests['CreateMultipartUpload'][0];
         $this->assertSame('CRC32', $create->getHeaderLine('x-amz-checksum-algorithm'));
@@ -3535,13 +3550,13 @@ final class S3StorageTest extends TestCase
         ]);
 
         // SSE-KMS: an attribute of the upload, set once.
-        $this->assertTrue(S3Storage::upload('big.bin', $file, true, ['ServerSideEncryption' => 'aws:kms', 'SSEKMSKeyId' => 'alias/files', 'BucketKeyEnabled' => true]));
+        $this->assertSame(self::BIG_BIN_URL, S3Storage::upload('big.bin', $file, true, ['ServerSideEncryption' => 'aws:kms', 'SSEKMSKeyId' => 'alias/files', 'BucketKeyEnabled' => true]));
         $this->assertSame('aws:kms', $this->awsRequests['CreateMultipartUpload'][0]->getHeaderLine('x-amz-server-side-encryption'));
         $this->assertSame('alias/files', $this->awsRequests['CreateMultipartUpload'][0]->getHeaderLine('x-amz-server-side-encryption-aws-kms-key-id'));
         $this->assertFalse($this->awsRequests['UploadPart'][0]->hasHeader('x-amz-server-side-encryption'));
 
         // SSE-C: the key must accompany every part and the completion as well.
-        $this->assertTrue(S3Storage::upload('big.bin', $file, true, ['SSECustomerAlgorithm' => 'AES256', 'SSECustomerKey' => $customerKey]));
+        $this->assertSame(self::BIG_BIN_URL, S3Storage::upload('big.bin', $file, true, ['SSECustomerAlgorithm' => 'AES256', 'SSECustomerKey' => $customerKey]));
         foreach (['CreateMultipartUpload', 'UploadPart', 'CompleteMultipartUpload'] as $command) {
             $request = $this->awsRequests[$command][1];
             $this->assertSame('AES256', $request->getHeaderLine('x-amz-server-side-encryption-customer-algorithm'), $command);
@@ -3761,5 +3776,233 @@ final class S3StorageTest extends TestCase
             "[AWS S3] find(): Error fetching object 'a/b.txt' from bucket '" . self::TEST_BUCKET . "': cURL error 7: Failed to connect to 127.0.0.1 port 9",
             S3Storage::getLastError()
         );
+    }
+
+    /** Control bytes of a service's message are escaped: getLastError() is one clean log line. */
+    public function testControlBytesOfAServiceMessageAreEscaped(): void
+    {
+        $this->installMockS3([
+            static fn ($cmd, $req) => new S3Exception("Access \x1b[31mDenied\x00\r\nX-Injected: 1", $cmd),
+            new Result(['Contents' => [['Key' => 'p/a.txt']], 'IsTruncated' => false]),
+            new Result(['Errors' => [['Key' => "p/a\x1b.txt", 'Code' => "Access\x07Denied", 'Message' => "No\r\nX-Injected: 1"]]]),
+            new Result(['Versions' => [['Key' => 'a.pdf', 'VersionId' => 'v1']], 'IsTruncated' => false]),
+            new Result(['Errors' => [['Key' => 'a.pdf', 'VersionId' => "v1\x1b[0m", 'Code' => "Access\x07Denied", 'Message' => "No\r\nX-Injected: 1"]]]),
+        ]);
+
+        $this->assertFalse(S3Storage::find('a/b.txt'));
+        $this->assertStringEndsWith(': Access \033[31mDenied\000 X-Injected: 1', (string) S3Storage::getLastError());
+
+        $this->assertFalse(S3Storage::delete('p/', true));
+        $this->assertStringEndsWith("first failure: 'p/a\\033.txt' — Access\\aDenied: No\\r\\nX-Injected: 1", (string) S3Storage::getLastError());
+
+        $this->assertFalse(S3Storage::deleteAllVersions('a.pdf'));
+        $this->assertStringEndsWith("first failure: version 'v1\\033[0m' — Access\\aDenied: No\\r\\nX-Injected: 1", (string) S3Storage::getLastError());
+    }
+
+    // =====================================================================
+    // S3 Express One Zone is refused: the SDK would fetch its session credentials through a client
+    // of its own, outside every setting of this class (pin, timeouts, credentials).
+    // =====================================================================
+
+    /** @return array<string, array{0: string}> */
+    public static function s3ExpressBucketProvider(): array
+    {
+        return [
+            'directory bucket'         => ['data--usw2-az1--x-s3'],
+            'directory access point'   => ['data--usw2-az1--xa-s3'],
+            'upper case, normalised'   => ['DATA--USE1-AZ4--X-S3'],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('s3ExpressBucketProvider')]
+    public function testAnS3ExpressBucketNameIsRefusedEverywhereBeforeAnyRequest(string $bucket): void
+    {
+        $this->assertFalse(S3Storage::setBucket($bucket));
+        $this->assertStringContainsString('which names an S3 Express One Zone directory bucket (or one of its access points); directory buckets are not supported', (string) S3Storage::getLastError());
+        $this->assertNull(S3Storage::getBucket());
+
+        $this->installMockS3([]);
+        $file = $this->tempFile();
+        $this->assertFalse(S3Storage::upload('a/b.txt', $file, true, [], $bucket));
+        $this->assertFalse(S3Storage::download('a/b.txt', 'TEXT', $bucket));
+        $this->assertFalse(S3Storage::presignedGetUrl('a/b.txt', 60, [], $bucket));
+        $this->assertFalse(S3Storage::presignedPutRequest('a/b.txt', 60, null, [], [], $bucket));
+        $this->assertFalse(S3Storage::list('', false, $bucket));
+        $this->assertFalse(S3Storage::copy('a/b.txt', 'a/c.txt', false, true, [], self::TEST_BUCKET, $bucket));
+        $this->assertFalse(S3Storage::deleteAllVersions('a/b.txt', $bucket));
+        $this->assertSame([], $this->awsCommands, 'refused before any request');
+    }
+
+    public function testTheClientIsBuiltWithS3ExpressSessionAuthOff(): void
+    {
+        $client = $this->buildClientWith(static fn () => null);
+
+        $this->assertTrue($client->getConfig('disable_express_session_auth'));
+        $this->assertFalse($client->getConfig('s3_express_identity_provider'), 'no provider: no second client is ever built');
+    }
+
+    // =====================================================================
+    // setTimeouts() / setMaxListPages()
+    // =====================================================================
+
+    public function testTimeoutsAreOptInValidatedAndClearedByReset(): void
+    {
+        $this->assertSame(['connect' => null, 'total' => null, 'lowSpeed' => null], S3Storage::getTimeouts());
+
+        $this->assertTrue(S3Storage::setTimeouts(5, 120, ['seconds' => 30, 'bytes' => 1024]));
+        $this->assertSame(['connect' => 5, 'total' => 120, 'lowSpeed' => ['bytes' => 1024, 'seconds' => 30]], S3Storage::getTimeouts());
+
+        foreach ([[0, null, null], [301, null, null], [null, 0, null], [null, 86401, null],
+                  [null, null, []], [null, null, ['bytes' => 1024]], [null, null, ['bytes' => 0, 'seconds' => 30]],
+                  [null, null, ['bytes' => 1024, 'seconds' => 3601]], [null, null, ['bytes' => '1024', 'seconds' => 30]],
+                  [null, null, ['bytes' => 1024, 'seconds' => 30, 'extra' => 1]]] as [$connect, $total, $lowSpeed]) {
+            $this->assertFalse(S3Storage::setTimeouts($connect, $total, $lowSpeed), var_export([$connect, $total, $lowSpeed], true));
+            $this->assertStringStartsWith('[AWS S3] setTimeouts(): ', (string) S3Storage::getLastError());
+        }
+        $this->assertSame(['connect' => 5, 'total' => 120, 'lowSpeed' => ['bytes' => 1024, 'seconds' => 30]], S3Storage::getTimeouts(), 'a refused call keeps the bounds');
+
+        self::buildClientOffline();
+        $this->assertTrue(S3Storage::setTimeouts(null, null));
+        $this->assertNull(self::peekClient(), 'the options are baked into the client');
+
+        $this->assertTrue(S3Storage::setTimeouts(1, 2));
+        S3Storage::reset();
+        $this->assertSame(['connect' => null, 'total' => null, 'lowSpeed' => null], S3Storage::getTimeouts());
+    }
+
+    public function testTheTimeoutsReachEveryRequestOfTheClassClient(): void
+    {
+        $this->isolateAwsConfiguration();
+        $this->assertTrue(S3Storage::setTimeouts(5, 120, ['bytes' => 1024, 'seconds' => 30]));
+        $this->installMockOnTheClassClient([new Result(['ContentLength' => 1])]);
+
+        $this->assertIsArray(S3Storage::find('a/b.txt'));
+
+        $http = $this->awsParams['HeadObject'][0]['@http'];
+        $this->assertSame(5, $http['connect_timeout']);
+        $this->assertSame(120, $http['timeout']);
+        $this->assertSame(30, $http['read_timeout'], 'a read of the PHP-stream handler waits at most the smaller bound');
+        $this->assertSame([CURLOPT_LOW_SPEED_LIMIT => 1024, CURLOPT_LOW_SPEED_TIME => 30], $http['curl']);
+    }
+
+    public function testWithoutTimeoutsTheRequestsCarryNone(): void
+    {
+        $this->isolateAwsConfiguration();
+        $this->installMockOnTheClassClient([new Result(['ContentLength' => 1])]);
+
+        $this->assertIsArray(S3Storage::find('a/b.txt'));
+
+        $http = $this->awsParams['HeadObject'][0]['@http'] ?? [];
+        foreach (['connect_timeout', 'timeout', 'read_timeout', 'curl'] as $option) {
+            $this->assertArrayNotHasKey($option, $http, 'unchanged default: ' . $option);
+        }
+    }
+
+    public function testTheListPageCapIsValidatedAndClearedByReset(): void
+    {
+        $this->assertSame(100000, S3Storage::getMaxListPages());
+        $this->assertFalse(S3Storage::setMaxListPages(0));
+        $this->assertStringContainsString('must be 1 or more', (string) S3Storage::getLastError());
+        $this->assertTrue(S3Storage::setMaxListPages(3));
+        $this->assertSame(3, S3Storage::getMaxListPages());
+        S3Storage::reset();
+        $this->assertSame(100000, S3Storage::getMaxListPages());
+    }
+
+    public function testAListingStopsAtThePageCap(): void
+    {
+        $this->assertTrue(S3Storage::setMaxListPages(2));
+        $this->installMockS3([self::listPage(['p/1'], 't1'), self::listPage(['p/2'], 't2'), self::listPage(['p/3'], null)]);
+
+        $this->assertFalse(S3Storage::list('p/'));
+        $this->assertSame("[AWS S3] list(): The listing of bucket '" . self::TEST_BUCKET . "', prefix 'p/' is still truncated after 2 pages, the cap of setMaxListPages(); stopped. Refusing to return a partial list as complete.", S3Storage::getLastError());
+        $this->assertCount(2, $this->awsCommands);
+    }
+
+    public function testAListingThatComesBackToAMarkerIsRefused(): void
+    {
+        $this->installMockS3([self::listPage(['p/1'], 'A'), self::listPage(['p/2'], 'B'), self::listPage(['p/3'], 'A')]);
+
+        $this->assertFalse(S3Storage::list('p/'));
+        $this->assertStringContainsString('came back to a marker it had already followed; refusing to loop', (string) S3Storage::getLastError());
+        $this->assertCount(3, $this->awsCommands);
+    }
+
+    /** @return array<string, array{0: list<string>, 1: list<string>}> */
+    public static function nonAscendingListingProvider(): array
+    {
+        return [
+            'the same keys again'      => [['p/1', 'p/2'], ['p/1', 'p/2']],
+            'a key before the last'    => [['p/1', 'p/5'], ['p/3']],
+            'unsorted within a page'   => [['p/2', 'p/1'], ['p/3']],
+            'a key outside the prefix' => [['p/1'], ['q/2']],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('nonAscendingListingProvider')]
+    public function testAListingThatDoesNotMoveForwardIsRefusedAndNothingOfThatPageDeleted(array $first, array $second): void
+    {
+        $this->installMockS3([self::listPage($first, 't1'), self::listPage($second, null)]);
+
+        $this->assertFalse(S3Storage::list('p/'));
+        $this->assertStringContainsString('returned a key outside the prefix or not after the previous one', (string) S3Storage::getLastError());
+
+        $this->awsCommands = [];
+        $this->awsParams = [];
+        $this->installMockS3([self::listPage($first, 't1'), new Result([]), self::listPage($second, null)]);
+        $this->assertFalse(S3Storage::delete('p/', true));
+        $this->assertStringContainsString('returned a key outside the prefix or not after the previous one', (string) S3Storage::getLastError());
+        $deleted = array_merge(...array_map(static fn (array $p): array => array_column($p['Delete']['Objects'], 'Key'), $this->awsParams['DeleteObjects'] ?? []));
+        $this->assertNotContains('q/2', $deleted, 'a key outside the prefix is never deleted');
+        $this->assertLessThanOrEqual(1, count($this->awsParams['DeleteObjects'] ?? []), 'the bad page is not deleted');
+    }
+
+    public function testDeleteRecursiveStopsAtThePageCapAndSaysWhatWasDeleted(): void
+    {
+        $this->assertTrue(S3Storage::setMaxListPages(1));
+        $this->installMockS3([self::listPage(['p/1'], 't1'), new Result([])]);
+
+        $this->assertFalse(S3Storage::delete('p/', true));
+        $this->assertStringEndsWith('the cap of setMaxListPages(); stopped. 1 object(s) were deleted.', (string) S3Storage::getLastError());
+    }
+
+    public function testDeleteAllVersionsStopsOnAMarkerSeenBeforeAndAtThePageCap(): void
+    {
+        $page = static fn (string $version, string $next): Result => new Result([
+            'Versions' => [['Key' => 'a.pdf', 'VersionId' => $version]],
+            'IsTruncated' => true, 'NextKeyMarker' => 'a.pdf', 'NextVersionIdMarker' => $next,
+        ]);
+        $this->installMockS3([
+            $page('v1', 'A'), new Result([]), $page('v2', 'B'), new Result([]), $page('v3', 'A'), new Result([]),
+            $page('v1', 'A'), new Result([]), $page('v2', 'B'), new Result([]),
+        ]);
+
+        $this->assertFalse(S3Storage::deleteAllVersions('a.pdf'));
+        $this->assertStringContainsString('came back to a marker it had already followed; refusing to loop. 3 version(s) were deleted.', (string) S3Storage::getLastError());
+
+        $this->assertTrue(S3Storage::setMaxListPages(2));
+        $this->assertFalse(S3Storage::deleteAllVersions('a.pdf'));
+        $this->assertStringContainsString('is still truncated after 2 pages, the cap of setMaxListPages(); stopped. 2 version(s) were deleted.', (string) S3Storage::getLastError());
+    }
+
+    /** @return array<string, array{0: mixed}> */
+    public static function badPartMarkerProvider(): array
+    {
+        return [
+            'the last part number' => [10000],
+            'beyond it'            => [99999999],
+            'not a number'         => ['abc'],
+            'zero'                 => [0],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('badPartMarkerProvider')]
+    public function testAPartListingCannotGoOnPastTheLastPartNumber(mixed $marker): void
+    {
+        $this->installMockS3([new Result(['Parts' => [['PartNumber' => 1, 'ETag' => '"e1"', 'Size' => 5]], 'IsTruncated' => true, 'NextPartNumberMarker' => $marker])]);
+
+        $this->assertFalse(S3Storage::listUploadedParts('videos/v.mp4', 'UPLOAD-1'));
+        $this->assertStringContainsString('is truncated but cannot be continued', (string) S3Storage::getLastError());
+        $this->assertCount(1, $this->awsCommands);
     }
 }

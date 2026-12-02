@@ -38,7 +38,7 @@ container, no configuration file.
 | `Number` | Rounding (round/floor/ceil), random decimals, parity |
 | `Parser` | Conversions: array ↔ XML/object, JSON extraction, canonical JSON (RFC 8785), base64/base64url, base32 (RFC 4648), hex/binary, booleans, text lines |
 | `RateLimiter` | Hits per bucket in fixed windows, in keyed files (no database) or in Redis for several servers (`RedisRateLimitStore`, atomic Lua); IPv6 counted by /64, networks by /24 and /48 |
-| `S3Storage` | Upload (multipart above 5 GiB), download (optionally bounded by a byte limit), copy, move, delete (or delete every version of a key), list and find objects on Amazon S3 or an S3-compatible endpoint (Cloudflare R2, MinIO …); presigned GET/PUT URLs (the PUT can bind its Content-Type), multipart uploads whose parts the client sends, user metadata; a hardened connection — no redirect followed, pinned to vetted addresses |
+| `S3Storage` | Upload (multipart above 5 GiB), download (optionally bounded by a byte limit), copy, move, delete (or delete every version of a key), list and find objects on Amazon S3 or an S3-compatible endpoint (Cloudflare R2, MinIO …); presigned GET/PUT URLs (the PUT can bind its Content-Type), multipart uploads whose parts the client sends, user metadata; a hardened connection — no redirect followed, pinned to vetted addresses, time-bounded requests (S3 Express directory buckets are not supported) |
 | `Security` | Field, file and string encryption, key generation and rotation, subkeys, blind-index hashes, signed form tokens, signed expiring tokens (verifiable in JavaScript), session-bound CSRF tokens, opaque API tokens with a checksum, numeric and recovery codes, TOTP (RFC 6238), webhook signatures (Standard Webhooks), PKCE (RFC 7636), passwords (Argon2id, tunable costs, rehash check), XSS sanitizing, input filtering |
 | `Spreadsheet` | Reads `.xlsx` / `.xls` / `.ods` / `.csv` / `.html` into arrays |
 | `SQL` | Literal escaping and batched MySQL `INSERT … ON DUPLICATE KEY UPDATE` builder |
@@ -178,6 +178,8 @@ S3Storage::setEndpoint($target['url']);
 S3Storage::setPinnedAddresses($target['curlResolve']);
 // or, without pinning, just never follow a redirect:
 S3Storage::setFollowRedirects(false);
+// and bound the time of every request (connect, total, lowest rate)
+S3Storage::setTimeouts(10, 300, ['bytes' => 1024, 'seconds' => 30]);
 
 S3Storage::upload('files/3f2c….enc', '/data/report.pdf.enc', false); // > 5 GiB goes multipart
 S3Storage::download('files/3f2c….enc', 'SAVE:[/tmp/report.pdf.enc]', '', 50 * 1048576); // refuses > 50 MiB
@@ -205,6 +207,8 @@ setters and `File::setDownloadBlockSize()` accept `null` to restore their defaul
 | `S3Storage::setFollowRedirects()` — `false`: the S3 client follows no HTTP redirect, and a 3xx answer (304 aside) is an error | `true` (the AWS SDK's own: up to 5 redirects) |
 | `S3Storage::setPinnedAddresses()` — `CURLOPT_RESOLVE` entries (`HTTP::resolvePublicUrl()`'s `curlResolve`): every request goes to a pinned address of its host (a host with none is refused before connecting), through cURL only, with no proxy and no redirect; `null` unpins | `null` (not pinned) |
 | `S3Storage::setMultipartThreshold()` — size above which `upload()` sends a local file as a multipart upload (8 MiB parts, a SHA-256 checksum per part, aborted on failure); 5 MiB to 5 GiB, `null` for the default | 5 GiB (the PutObject limit) |
+| `S3Storage::setTimeouts($connectSeconds, $totalSeconds, $lowSpeed)` — opt-in bounds on every request: connect (1–300 s), total per request (1–86400 s), and a lowest rate (`['bytes' => …, 'seconds' => …]`, ext-curl); the SDK retries a timed-out request (3 attempts) | none (cURL's own 300 s connect, no total) |
+| `S3Storage::setMaxListPages()` — the most pages `list()`, `delete($recursive)` and `deleteAllVersions()` follow before failing; every listing also fails as soon as it stops moving forward | 100,000 pages |
 | `S3Storage::setCopyChecksumAlgorithm()` — checksum algorithm `copy()`/`move()`/`rename()` ask CopyObject for: one S3 defines (`CRC32`, `CRC32C`, `SHA1`, `SHA256`, `CRC64NVME`, `SHA512`, `MD5`, `XXHASH64`, `XXHASH3`, `XXHASH128`, any case), or `null` for none (for an S3-compatible service that does not support it); any other value returns `false`. A per-call `$options['ChecksumAlgorithm']` follows the same list | `'auto'`: SHA-256, none when the endpoint the S3 client sends to has a host ending in `.r2.cloudflarestorage.com` (Cloudflare R2's S3 API, which does not support it on CopyObject). That endpoint is the `setEndpoint()` value, else the one the AWS SDK configures by itself from `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL` or `endpoint_url` in the shared AWS config. A proxy or custom domain in front of R2 is not detected |
 
 **Cloudflare R2 and `$overwrite = false`.** On an R2 S3 API endpoint (detected as above), `copy()`, `move()`
