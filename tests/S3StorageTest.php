@@ -3867,27 +3867,52 @@ final class S3StorageTest extends TestCase
         ]);
 
         $this->assertTrue(S3Storage::deleteAllVersions('a.pdf'));
+        $this->assertSame(['ListObjectVersions', 'DeleteObjects', 'ListObjectVersions', 'DeleteObjects', 'ListObjectVersions'], $this->awsCommands);
         $this->assertSame([['Key' => 'a.pdf', 'VersionId' => 'm1']], $this->deletedVersions(1));
-        $this->assertCount(3, $this->awsParams['ListObjectVersions']);
     }
 
-    /** @return array<string, array{0: int, 1: bool}> */
+    /**
+     * A listing counts what ALL its pages found: the second page holds nothing of the key, but the
+     * first one did, so a confirmation listing follows.
+     */
+    public function testDeleteAllVersionsConfirmsOnlyAfterAWholeListingFoundNothing(): void
+    {
+        $this->installMockS3([
+            new Result(['Versions' => [['Key' => 'a.pdf', 'VersionId' => 'v2'], ['Key' => 'a.pdf', 'VersionId' => 'v1']], 'IsTruncated' => true, 'NextKeyMarker' => 'a.pdf', 'NextVersionIdMarker' => 'v1']),
+            new Result([]),
+            new Result(['Versions' => [['Key' => 'a.pdf.x', 'VersionId' => 'x1']], 'IsTruncated' => false]),
+            new Result(['Versions' => [['Key' => 'a.pdf.x', 'VersionId' => 'x1']], 'IsTruncated' => false]),
+        ]);
+
+        $this->assertTrue(S3Storage::deleteAllVersions('a.pdf'));
+        $this->assertSame(['ListObjectVersions', 'DeleteObjects', 'ListObjectVersions', 'ListObjectVersions'], $this->awsCommands);
+        $this->assertArrayNotHasKey('KeyMarker', $this->awsParams['ListObjectVersions'][2], 'the confirmation starts over');
+        $this->assertSame([['Key' => 'a.pdf', 'VersionId' => 'v2'], ['Key' => 'a.pdf', 'VersionId' => 'v1']], $this->allDeletedVersions());
+    }
+
+    /** @return array<string, array{0: int, 1: int, 2: bool}> */
     public static function pageLengthProvider(): array
     {
         return [
-            'exactly the 1000 asked' => [1000, true],
-            'one more than asked'    => [1001, false],
+            'exactly the 1000 asked'           => [1000, 0, true],
+            'one more than asked'              => [1001, 0, false],
+            'versions and delete markers, 1001' => [600, 401, false],
         ];
     }
 
     /**
      * Nothing of the key on a page that holds every entry asked for is a confirmation; on a page
-     * holding more it is not, however often it comes back. Nothing of the other keys is deleted.
+     * holding more (versions and delete markers of any key count) it is not, however often it
+     * comes back. Nothing of the other keys is deleted.
      */
     #[\PHPUnit\Framework\Attributes\DataProvider('pageLengthProvider')]
-    public function testAPageLongerThanTheMaxKeysAskedNeverConfirms(int $entries, bool $confirmed): void
+    public function testDeleteAllVersionsNeverConfirmsOnAPageLongerThanTheMaxKeysAsked(int $versions, int $deleteMarkers, bool $confirmed): void
     {
-        $page = static fn (): Result => new Result(['Versions' => self::versionEntries('a.pdf.bak', 'b', 0, $entries), 'IsTruncated' => false]);
+        $page = static fn (): Result => new Result([
+            'Versions' => self::versionEntries('a.pdf.bak', 'b', 0, $versions),
+            'DeleteMarkers' => self::versionEntries('a.pdf.bak', 'm', 0, $deleteMarkers),
+            'IsTruncated' => false,
+        ]);
         $this->installMockS3([$page(), $page(), $page(), $page()]);
 
         $this->assertSame($confirmed, S3Storage::deleteAllVersions('a.pdf'));
@@ -3904,7 +3929,7 @@ final class S3StorageTest extends TestCase
     }
 
     /** An entry of the key without a VersionId cannot be deleted, so it is never taken as gone. */
-    public function testAnEntryOfTheKeyWithoutAVersionIdIsNeverTakenAsGone(): void
+    public function testDeleteAllVersionsNeverTakesAnEntryWithoutAVersionIdAsGone(): void
     {
         $this->installMockS3([
             new Result(['Versions' => [['Key' => 'a.pdf', 'VersionId' => 'v1'], ['Key' => 'a.pdf'], ['Key' => 'a.pdf.bak']], 'IsTruncated' => false]),
@@ -3920,18 +3945,107 @@ final class S3StorageTest extends TestCase
         $this->assertSame([['Key' => 'a.pdf', 'VersionId' => 'v1']], $this->allDeletedVersions());
     }
 
-    /** setMaxListPages() caps each listing, not the deletion and its confirmations together. */
+    /**
+     * setMaxListPages() caps each listing, and each listing has markers of its own: with a cap of 2,
+     * the deletion pass follows 2 pages, and so does the confirmation — after the same marker 'v1'
+     * (a delete that did nothing), which is not a loop in a new listing.
+     */
     public function testThePageCapAppliesToEachListingOfDeleteAllVersions(): void
     {
-        $this->assertTrue(S3Storage::setMaxListPages(1));
+        $this->assertTrue(S3Storage::setMaxListPages(2));
+        $truncatedAtV1 = static fn (): Result => new Result(['Versions' => [['Key' => 'a.pdf', 'VersionId' => 'v1']], 'IsTruncated' => true, 'NextKeyMarker' => 'a.pdf', 'NextVersionIdMarker' => 'v1']);
         $this->installMockS3([
-            new Result(['Versions' => [['Key' => 'a.pdf', 'VersionId' => 'v1']], 'IsTruncated' => false]),
-            new Result([]),
-            new Result(['IsTruncated' => false]),
+            $truncatedAtV1(), new Result([]), new Result(['IsTruncated' => false]), // page A, its deletion, page B
+            $truncatedAtV1(), new Result([]), new Result(['IsTruncated' => false]), // page C, its deletion, page D
+            new Result(['IsTruncated' => false]),                                   // page E
         ]);
 
-        $this->assertTrue(S3Storage::deleteAllVersions('a.pdf'));
-        $this->assertCount(2, $this->awsParams['ListObjectVersions']);
+        $this->assertTrue(S3Storage::deleteAllVersions('a.pdf'), (string) S3Storage::getLastError());
+        $this->assertSame(
+            ['ListObjectVersions', 'DeleteObjects', 'ListObjectVersions', 'ListObjectVersions', 'DeleteObjects', 'ListObjectVersions', 'ListObjectVersions'],
+            $this->awsCommands
+        );
+        $this->assertSame([null, 'v1', null, 'v1', null], array_map(static fn (array $p): ?string => $p['VersionIdMarker'] ?? null, $this->awsParams['ListObjectVersions']));
+    }
+
+    /** @return array<string, array{0: array<string, mixed>, 1: string}> */
+    public static function entryOutsideThePrefixProvider(): array
+    {
+        return [
+            'another key'          => [['Key' => 'b.txt', 'VersionId' => 'b1'], "('b.txt')"],
+            'a key before it'      => [['Key' => 'a.pd', 'VersionId' => 'p1'], "('a.pd')"],
+            'no Key'               => [['VersionId' => 'n1'], '(no Key)'],
+            'a Key escaped'        => [['Key' => "z\x1b[2J.txt", 'VersionId' => 'z1'], "('z\\033[2J.txt')"],
+        ];
+    }
+
+    /**
+     * A server that ignores Prefix (or leaves out <Key>): skipping its entries as "another key"
+     * would let the next listing — nothing but such entries — confirm while versions of the key
+     * may remain. False at the first such entry; the key's own versions on that page are still
+     * deleted, the others never.
+     *
+     * @param array<string, mixed> $outside
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('entryOutsideThePrefixProvider')]
+    public function testDeleteAllVersionsFailsOnAnEntryOutsideTheKeysPrefix(array $outside, string $shown): void
+    {
+        $this->installMockS3([
+            new Result(['Versions' => [['Key' => 'a.pdf', 'VersionId' => 'v1'], ['Key' => 'a.pdf.bak', 'VersionId' => 'k1']], 'DeleteMarkers' => [$outside], 'IsTruncated' => false]),
+            new Result([]),
+            // What a confirmation would get from this server: it would "confirm" if trusted.
+            new Result(['DeleteMarkers' => [$outside], 'IsTruncated' => false]),
+        ]);
+
+        $this->assertFalse(S3Storage::deleteAllVersions('a.pdf'));
+        $this->assertSame(
+            "[AWS S3] deleteAllVersions(): The version listing of 'a.pdf' in bucket '" . self::TEST_BUCKET . "' returned an entry outside the key's prefix {$shown}, so it cannot show every version of it; stopped after deleting 1 version(s).",
+            S3Storage::getLastError()
+        );
+        $this->assertSame(['ListObjectVersions', 'DeleteObjects'], $this->awsCommands, 'no confirmation of a listing that cannot be trusted');
+        $this->assertSame([['Key' => 'a.pdf', 'VersionId' => 'v1']], $this->allDeletedVersions());
+    }
+
+    /** A truncated page whose NextKeyMarker left the prefix would end the listing on a page that proves nothing. */
+    public function testDeleteAllVersionsFailsOnANextKeyMarkerOutsideTheKeysPrefix(): void
+    {
+        $this->installMockS3([
+            new Result(['Versions' => [['Key' => 'a.pdf', 'VersionId' => 'v1']], 'IsTruncated' => true, 'NextKeyMarker' => 'b.txt', 'NextVersionIdMarker' => 'b1']),
+            new Result([]),
+            // What a confirmation would get from this server: it would "confirm" if trusted.
+            new Result(['Versions' => [['Key' => 'b.txt', 'VersionId' => 'b1']], 'IsTruncated' => true, 'NextKeyMarker' => 'c.txt', 'NextVersionIdMarker' => 'c1']),
+        ]);
+
+        $this->assertFalse(S3Storage::deleteAllVersions('a.pdf'));
+        $this->assertSame(
+            "[AWS S3] deleteAllVersions(): The version listing of 'a.pdf' in bucket '" . self::TEST_BUCKET . "' is truncated with a NextKeyMarker outside the key's prefix ('b.txt'); stopped after deleting 1 version(s).",
+            S3Storage::getLastError()
+        );
+        $this->assertSame(['ListObjectVersions', 'DeleteObjects'], $this->awsCommands);
+    }
+
+    /** A listing that stops early still says which versions S3 had refused to delete in it. */
+    public function testDeleteAllVersionsStoppedEarlyStillReportsTheRefusals(): void
+    {
+        $refusal = new Result(['Errors' => [['Key' => 'a.pdf', 'VersionId' => 'v1', 'Code' => 'AccessDenied', 'Message' => "Object is\r\nWORM protected"]]]);
+        $page = new Result(['Versions' => [['Key' => 'a.pdf', 'VersionId' => 'v2'], ['Key' => 'a.pdf', 'VersionId' => 'v1']], 'IsTruncated' => true, 'NextKeyMarker' => 'a.pdf', 'NextVersionIdMarker' => 'v1']);
+        $this->installMockS3([
+            $page, $refusal, new Result(['Versions' => [['Key' => 'a.pdf', 'VersionId' => 'v0']], 'IsTruncated' => true]), new Result([]),
+        ]);
+
+        $this->assertFalse(S3Storage::deleteAllVersions('a.pdf'));
+        $this->assertSame(
+            "[AWS S3] deleteAllVersions(): The version listing of 'a.pdf' in bucket '" . self::TEST_BUCKET . "' is truncated but carries no NextKeyMarker; stopped after deleting 2 version(s); 1 version(s) could NOT be deleted (first failure: version 'v1' — AccessDenied: Object is WORM protected).",
+            S3Storage::getLastError()
+        );
+
+        $this->assertTrue(S3Storage::setMaxListPages(1));
+        $this->installMockS3([$page, $refusal]);
+        $this->assertFalse(S3Storage::deleteAllVersions('a.pdf'));
+        $this->assertStringEndsWith(
+            "the cap of setMaxListPages(); stopped. 1 version(s) were deleted; 1 version(s) could NOT be deleted (first failure: version 'v1' — AccessDenied: Object is WORM protected).",
+            (string) S3Storage::getLastError()
+        );
     }
 
     // =====================================================================
@@ -4020,8 +4134,37 @@ final class S3StorageTest extends TestCase
         $this->assertFalse(S3Storage::delete('p/', true));
         $this->assertStringEndsWith("first failure: 'p/a\\033.txt' — Access\\aDenied: No\\r\\nX-Injected: 1", (string) S3Storage::getLastError());
 
+        // deleteAllVersions()' failure fields go through oneLine(): the line break becomes a space.
         $this->assertFalse(S3Storage::deleteAllVersions('a.pdf'));
-        $this->assertStringEndsWith("first failure: version 'v1\\033[0m' — Access\\aDenied: No\\r\\nX-Injected: 1", (string) S3Storage::getLastError());
+        $this->assertStringEndsWith("first failure: version 'v1\\033[0m' — Access\\aDenied: No X-Injected: 1", (string) S3Storage::getLastError());
+    }
+
+    /**
+     * A service's text is cut to its first 512 bytes, on a UTF-8 character boundary, and marked
+     * "…" — then escaped as before: a hostile or broken server cannot make getLastError() huge.
+     */
+    public function testAnOverLongServiceMessageIsCappedAndStillEscaped(): void
+    {
+        // 5 bytes of control sequence, then 600 two-byte characters: byte 512 falls inside one.
+        $long = "\x1b[31m" . str_repeat('é', 600);
+        $capped = '\033[31m' . str_repeat('é', 253) . '…';
+        $this->installMockS3([
+            static fn ($cmd, $req) => new S3Exception($long, $cmd),
+            new Result(['Versions' => [['Key' => 'a.pdf', 'VersionId' => 'v1']], 'IsTruncated' => false]),
+            new Result(['Errors' => [['Key' => 'a.pdf', 'VersionId' => str_repeat('v', 600), 'Code' => 'AccessDenied', 'Message' => $long]]]),
+        ]);
+
+        $this->assertFalse(S3Storage::find('a/b.txt'));
+        $this->assertSame("[AWS S3] find(): Error fetching object 'a/b.txt' from bucket '" . self::TEST_BUCKET . "': " . $capped, S3Storage::getLastError());
+        $this->assertTrue(mb_check_encoding((string) S3Storage::getLastError(), 'UTF-8'), 'never cut inside a character');
+
+        $this->assertFalse(S3Storage::deleteAllVersions('a.pdf'));
+        $this->assertStringEndsWith("first failure: version '" . str_repeat('v', 512) . "…' — AccessDenied: " . $capped, (string) S3Storage::getLastError());
+        $this->assertTrue(mb_check_encoding((string) S3Storage::getLastError(), 'UTF-8'));
+
+        // At the limit nothing is cut.
+        $this->assertSame(str_repeat('x', 512), (new \ReflectionMethod(S3Storage::class, 'oneLine'))->invoke(null, str_repeat('x', 512)));
+        $this->assertSame(str_repeat('x', 512) . '…', (new \ReflectionMethod(S3Storage::class, 'oneLine'))->invoke(null, str_repeat('x', 513)));
     }
 
     // =====================================================================

@@ -734,7 +734,8 @@ Argon2id via `password_hash`/`password_verify`. Never use the encryption helpers
   before `delete()` acts on the page) — and after `setMaxListPages()` pages (100,000 by default);
   `listUploadedParts()` needs ascending part markers below 10,000. Service text that reaches
   `getLastError()` (error messages, the per-key failures of a deletion) has its control bytes
-  escaped.
+  escaped; error messages and the failures `deleteAllVersions()` reports are also cut to their
+  first 512 bytes (on a UTF-8 character boundary, marked `…`).
 - **S3 downloads and versions** — `S3Storage::download(..., $maxBytes)` refuses an object over the
   limit: before its body when the response declares a larger `Content-Length`, otherwise at the
   first byte past the limit, which a sink refuses (cURL aborts the transfer), so no more than the
@@ -746,9 +747,12 @@ Argon2id via `password_hash`/`password_verify`. Never use the encryption helpers
   only when a listing of the key, from the start, finds none of them left: after the deletion pass
   it lists again, deletes what that listing still shows and lists again, up to 3 confirmation
   listings, then returns `false`. A page with more entries than the 1,000 it asks for (`MaxKeys`)
-  never ends the deletion, whatever its `IsTruncated` says (S3Mock 5.2.3 answers 1,001 versions and
-  `IsTruncated=false` while more remain), and never confirms. An entry of the key without a
-  `VersionId` returns `false` too.
+  never ends the deletion, whatever its `IsTruncated` says, and never confirms. Adobe S3Mock 5.2.3
+  answers 1,001 versions and `IsTruncated=false` while more remain, so there one call reaches
+  `true` for up to 3 × 1,001 versions (plus the delete markers on those pages); above that it
+  returns `false`, and a further call continues. An entry of the key without a `VersionId`, an
+  entry outside the key's prefix or without a `Key`, and a truncated page whose `NextKeyMarker`
+  is outside the prefix (a server that did not apply `Prefix`) return `false` too.
 - **S3 large uploads** — `S3Storage::upload()` sends a file above `getMultipartThreshold()` (5 GiB,
   PutObject's limit, by default) as a multipart upload: every part carries the SHA-256 of its own
   bytes, which S3 verifies, so the object's checksum is composite (`…-<parts>`), not the SHA-256 of

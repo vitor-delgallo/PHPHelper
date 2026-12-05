@@ -179,6 +179,9 @@ class S3Storage
      */
     private const VERSION_DELETE_CONFIRMATIONS = 3;
 
+    /** The most bytes of a service's text getLastError() keeps, before escaping (see oneLine()). */
+    private const SERVICE_TEXT_MAX_BYTES = 512;
+
     /**
      * Bucket-name suffixes the SDK's endpoint rules send somewhere other than the bucket of the
      * configured endpoint, refused by validateBucketName() (see there), with what they name.
@@ -2635,13 +2638,16 @@ class S3Storage
      * - EXACT key match: ListObjectVersions can only filter by prefix, so every entry listed is
      *   compared with $key byte for byte, and only equal keys are deleted. "a.pdf" never touches
      *   "a.pdf.bak" or "a.pdf/x". No extension is required (unlike delete()), and the key is used
-     *   verbatim.
+     *   verbatim. An entry outside the prefix or without a Key, or a truncated page whose
+     *   NextKeyMarker is outside it, is a server that did not apply Prefix: false, as that listing
+     *   cannot show every version of $key (its versions of $key are still deleted first).
      * - The listing (MaxKeys 1000) is followed page by page while it is still on $key: S3 lists
      *   keys in ascending order and $key comes before every longer key that starts with it, so a
-     *   page whose NextKeyMarker is another key means none of $key's versions are left to list.
-     *   Each page's versions are removed with DeleteObjects (VersionId per entry, at most 1000 per
-     *   request). A version marker already followed, and more than getMaxListPages() pages in one
-     *   listing (see setMaxListPages()), stop it with false.
+     *   page whose NextKeyMarker is another key under the prefix means none of $key's versions are
+     *   left to list. Each page's versions are removed with DeleteObjects (VersionId per entry, at
+     *   most 1000 per request). A version marker already followed, and more than getMaxListPages()
+     *   pages in one listing (see setMaxListPages()), stop it with false. A listing stopped early
+     *   also reports the versions S3 had refused to delete so far.
      * - Confirmed before true: after a listing that deleted anything, the key is listed again from
      *   the start, and whatever that listing still shows is deleted and listed again, up to 3
      *   confirmation listings. Only a listing that finds no version or delete marker of $key
@@ -2649,10 +2655,11 @@ class S3Storage
      *   (getLastError() says how many; call it again to go on).
      * - A page with more entries than the 1000 asked is never read as the last one, whatever its
      *   IsTruncated says: its versions are deleted (1000 per request) and the next listing decides.
-     *   S3Mock 5.2.3 answers MaxKeys + 1 versions (delete markers besides) and IsTruncated=false
-     *   while more remain, so there each listing removes about one page; a key that needs more
-     *   listings than the confirmations allow returns false. A listing with a page that long never
-     *   confirms, even with nothing of $key on it.
+     *   Adobe S3Mock 5.2.3 answers MaxKeys + 1 versions (delete markers besides) and
+     *   IsTruncated=false while more remain, so there each listing removes one such page: with 3
+     *   confirmations, one call reaches true for up to 3 × 1,001 versions (plus the delete markers
+     *   on those pages); above that it returns false, and a further call continues. A listing with
+     *   a page that long never confirms, even with nothing of $key on it.
      * - An entry of $key listed without a VersionId cannot be deleted by version: false.
      * - Versions that S3 refuses to delete (Object Lock retention or legal hold, MFA delete,
      *   AccessDenied) are counted: the rest of that listing is still deleted, then the call
@@ -2709,12 +2716,24 @@ class S3Storage
 
                     $entries = 0;
                     $withoutVersionId = false;
+                    $outsidePrefix = false;
+                    $outsideKey = null;
                     $batch = [];
                     foreach (['Versions', 'DeleteMarkers'] as $list) {
                         foreach ($page[$list] ?? [] as $entry) {
                             $entries++;
-                            if (($entry['Key'] ?? null) !== $key) {
+                            $entryKey = $entry['Key'] ?? null;
+                            // A server that ignores Prefix, or leaves out <Key>: what it lists says
+                            // nothing about $key, and skipping it as "another key" would confirm.
+                            if (!is_string($entryKey) || !str_starts_with($entryKey, $key)) {
+                                if (!$outsidePrefix) {
+                                    $outsidePrefix = true;
+                                    $outsideKey = is_string($entryKey) ? $entryKey : null;
+                                }
                                 continue;
+                            }
+                            if ($entryKey !== $key) {
+                                continue; // "a.pdf.bak", "a.pdf/x": under the prefix, never deleted
                             }
                             $versionId = $entry['VersionId'] ?? null;
                             if (is_string($versionId) && $versionId !== '') {
@@ -2742,9 +2761,16 @@ class S3Storage
                         }
                     }
 
+                    // Each early stop below also reports the refusals already counted.
+                    if ($outsidePrefix) {
+                        $shown = $outsideKey !== null ? "'" . self::oneLine($outsideKey) . "'" : 'no Key';
+                        self::$lastError = "[AWS S3] deleteAllVersions(): The version listing of '{$key}' in bucket '{$bucket}' returned an entry outside the key's prefix ({$shown}), so it cannot show every version of it; stopped after deleting {$deleted} version(s)" . self::refusedVersions($failed, $firstFailure) . '.';
+                        return false;
+                    }
+
                     // Skipping it would let a listing that still shows $key confirm that nothing is left.
                     if ($withoutVersionId) {
-                        self::$lastError = "[AWS S3] deleteAllVersions(): The version listing of '{$key}' in bucket '{$bucket}' returned an entry of it without a VersionId, which cannot be deleted by version; stopped after deleting {$deleted} version(s).";
+                        self::$lastError = "[AWS S3] deleteAllVersions(): The version listing of '{$key}' in bucket '{$bucket}' returned an entry of it without a VersionId, which cannot be deleted by version; stopped after deleting {$deleted} version(s)" . self::refusedVersions($failed, $firstFailure) . '.';
                         return false;
                     }
 
@@ -2754,18 +2780,24 @@ class S3Storage
                         $nextKey = $page['NextKeyMarker'] ?? null;
                         $nextVersion = $page['NextVersionIdMarker'] ?? null;
                         if (!is_string($nextKey) || $nextKey === '') {
-                            self::$lastError = "[AWS S3] deleteAllVersions(): The version listing of '{$key}' in bucket '{$bucket}' is truncated but carries no NextKeyMarker; stopped after deleting {$deleted} version(s).";
+                            self::$lastError = "[AWS S3] deleteAllVersions(): The version listing of '{$key}' in bucket '{$bucket}' is truncated but carries no NextKeyMarker; stopped after deleting {$deleted} version(s)" . self::refusedVersions($failed, $firstFailure) . '.';
+                            return false;
+                        }
+                        // A listing under the prefix continues under it; a marker past it would end the
+                        // listing on a page that proves nothing about $key.
+                        if (!str_starts_with($nextKey, $key)) {
+                            self::$lastError = "[AWS S3] deleteAllVersions(): The version listing of '{$key}' in bucket '{$bucket}' is truncated with a NextKeyMarker outside the key's prefix ('" . self::oneLine($nextKey) . "'); stopped after deleting {$deleted} version(s)" . self::refusedVersions($failed, $firstFailure) . '.';
                             return false;
                         }
                         if ($nextKey === $key) {
                             // More of $key's versions may follow. A marker that does not move would loop.
                             if (!is_string($nextVersion) || $nextVersion === '' || $nextVersion === $previous) {
-                                self::$lastError = "[AWS S3] deleteAllVersions(): The version listing of '{$key}' in bucket '{$bucket}' is truncated but cannot be continued; stopped after deleting {$deleted} version(s).";
+                                self::$lastError = "[AWS S3] deleteAllVersions(): The version listing of '{$key}' in bucket '{$bucket}' is truncated but cannot be continued; stopped after deleting {$deleted} version(s)" . self::refusedVersions($failed, $firstFailure) . '.';
                                 return false;
                             }
                             $stop = self::listingCannotContinue('deleteAllVersions', "the versions of '{$key}' in bucket '{$bucket}'", $pages, $nextVersion, $markers);
                             if ($stop !== null) {
-                                self::$lastError = "{$stop} {$deleted} version(s) were deleted.";
+                                self::$lastError = "{$stop} {$deleted} version(s) were deleted" . self::refusedVersions($failed, $firstFailure) . '.';
                                 return false;
                             }
                             $versionMarker = $nextVersion;
@@ -2774,16 +2806,17 @@ class S3Storage
                 } while ($versionMarker !== null);
 
                 if ($failed > 0) {
-                    // The failure fields are the service's text: escaped, getLastError() goes to logs.
+                    // The failure fields are the service's text: one escaped, capped line (oneLine()),
+                    // getLastError() goes to logs.
                     self::$lastError = sprintf(
                         "[AWS S3] deleteAllVersions(): %d version(s) of '%s' in bucket '%s' could NOT be deleted (%d were); first failure: version '%s' — %s: %s",
                         $failed,
                         $key,
                         $bucket,
                         $deleted,
-                        addcslashes((string) ($firstFailure['VersionId'] ?? '?'), "\0..\37\177"),
-                        addcslashes((string) ($firstFailure['Code'] ?? '?'), "\0..\37\177"),
-                        addcslashes((string) ($firstFailure['Message'] ?? ''), "\0..\37\177")
+                        self::oneLine((string) ($firstFailure['VersionId'] ?? '?')),
+                        self::oneLine((string) ($firstFailure['Code'] ?? '?')),
+                        self::oneLine((string) ($firstFailure['Message'] ?? ''))
                     );
                     return false;
                 }
@@ -4518,12 +4551,47 @@ class S3Storage
     }
 
     /**
+     * The end of a deleteAllVersions() message that stops a listing early: '' when S3 has refused
+     * no version so far, else "; N version(s) could NOT be deleted (first failure: version 'v' —
+     * Code: Message)", the service's text through oneLine().
+     *
+     * @param array<string, mixed>|null $firstFailure The first entry of a DeleteObjects Errors.
+     */
+    private static function refusedVersions(int $failed, ?array $firstFailure): string
+    {
+        if ($failed === 0) {
+            return '';
+        }
+
+        return sprintf(
+            "; %d version(s) could NOT be deleted (first failure: version '%s' — %s: %s)",
+            $failed,
+            self::oneLine((string) ($firstFailure['VersionId'] ?? '?')),
+            self::oneLine((string) ($firstFailure['Code'] ?? '?')),
+            self::oneLine((string) ($firstFailure['Message'] ?? ''))
+        );
+    }
+
+    /**
      * Text that came from outside (a service's message), made safe for one log line: runs of
-     * whitespace become one space, and every other control byte is escaped ("\033", "\000" …).
+     * whitespace become one space, the text is cut to its first SERVICE_TEXT_MAX_BYTES bytes (on a
+     * UTF-8 character boundary, "…" appended), and every other control byte is escaped ("\033",
+     * "\000" …), which can make the result up to four times that long.
      */
     private static function oneLine(string $text): string
     {
-        return addcslashes(trim((string) preg_replace('/\s+/', ' ', $text)), "\0..\37\177");
+        $text = trim((string) preg_replace('/\s+/', ' ', $text));
+        if (strlen($text) > self::SERVICE_TEXT_MAX_BYTES) {
+            // Back off to the start of the character the cut falls in (UTF-8 continuation bytes are
+            // 10xxxxxx; at most 3 of them, so invalid UTF-8 cannot move the cut further).
+            $cut = self::SERVICE_TEXT_MAX_BYTES;
+            for ($i = 0; $i < 3 && (ord($text[$cut]) & 0xC0) === 0x80; $i++) {
+                $cut--;
+            }
+            $text = substr($text, 0, $cut) . '…';
+        }
+
+        return addcslashes($text, "\0..\37\177");
     }
 
     /**
