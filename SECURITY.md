@@ -742,7 +742,13 @@ Argon2id via `password_hash`/`password_verify`. Never use the encryption helpers
   returned or kept. Such a refusal is not retried. `DOWNLOAD_STREAM` relays as it receives, so an
   object without a declared size is cut mid-relay (the client gets a truncated download).
   `S3Storage::deleteAllVersions()` removes every version and delete marker of one key, matched
-  byte for byte among the prefix listing — never another key that starts with it.
+  byte for byte among the prefix listing — never another key that starts with it. It returns `true`
+  only when a listing of the key, from the start, finds none of them left: after the deletion pass
+  it lists again, deletes what that listing still shows and lists again, up to 3 confirmation
+  listings, then returns `false`. A page with more entries than the 1,000 it asks for (`MaxKeys`)
+  never ends the deletion, whatever its `IsTruncated` says (S3Mock 5.2.3 answers 1,001 versions and
+  `IsTruncated=false` while more remain), and never confirms. An entry of the key without a
+  `VersionId` returns `false` too.
 - **S3 large uploads** — `S3Storage::upload()` sends a file above `getMultipartThreshold()` (5 GiB,
   PutObject's limit, by default) as a multipart upload: every part carries the SHA-256 of its own
   bytes, which S3 verifies, so the object's checksum is composite (`…-<parts>`), not the SHA-256 of

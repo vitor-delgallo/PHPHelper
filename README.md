@@ -183,7 +183,7 @@ S3Storage::setTimeouts(10, 300, ['bytes' => 1024, 'seconds' => 30]);
 
 S3Storage::upload('files/3f2c….enc', '/data/report.pdf.enc', false); // > 5 GiB goes multipart
 S3Storage::download('files/3f2c….enc', 'SAVE:[/tmp/report.pdf.enc]', '', 50 * 1048576); // refuses > 50 MiB
-S3Storage::deleteAllVersions('files/3f2c….enc');                    // every version, exact key only
+S3Storage::deleteAllVersions('files/3f2c….enc');                    // every version, exact key only; true once a new listing finds none
 ```
 
 Every method returns `false` on failure (an upload refused because the key exists under
@@ -208,7 +208,7 @@ setters and `File::setDownloadBlockSize()` accept `null` to restore their defaul
 | `S3Storage::setPinnedAddresses()` — `CURLOPT_RESOLVE` entries (`HTTP::resolvePublicUrl()`'s `curlResolve`): every request goes to a pinned address of its host (a host with none is refused before connecting), through cURL only, with no proxy and no redirect; `null` unpins | `null` (not pinned) |
 | `S3Storage::setMultipartThreshold()` — size above which `upload()` sends a local file as a multipart upload (8 MiB parts, a SHA-256 checksum per part, aborted on failure); 5 MiB to 5 GiB, `null` for the default | 5 GiB (the PutObject limit) |
 | `S3Storage::setTimeouts($connectSeconds, $totalSeconds, $lowSpeed)` — opt-in bounds on every request: connect (1–300 s), total per request (1–86400 s), and a lowest rate (`['bytes' => …, 'seconds' => …]`, ext-curl); the SDK retries a timed-out request (3 attempts); with a bound, `DOWNLOAD_STREAM` goes through cURL and receives the object before relaying it | none (cURL's own 300 s connect, no total) |
-| `S3Storage::setMaxListPages()` — the most pages `list()`, `delete($recursive)` and `deleteAllVersions()` follow before failing; every listing also fails as soon as it stops moving forward | 100,000 pages |
+| `S3Storage::setMaxListPages()` — the most pages `list()`, `delete($recursive)` and each listing of `deleteAllVersions()` follow before failing; every listing also fails as soon as it stops moving forward | 100,000 pages |
 | `S3Storage::setCopyChecksumAlgorithm()` — checksum algorithm `copy()`/`move()`/`rename()` ask CopyObject for: one S3 defines (`CRC32`, `CRC32C`, `SHA1`, `SHA256`, `CRC64NVME`, `SHA512`, `MD5`, `XXHASH64`, `XXHASH3`, `XXHASH128`, any case), or `null` for none (for an S3-compatible service that does not support it); any other value returns `false`. A per-call `$options['ChecksumAlgorithm']` follows the same list | `'auto'`: SHA-256, none when the endpoint the S3 client sends to has a host ending in `.r2.cloudflarestorage.com` (Cloudflare R2's S3 API, which does not support it on CopyObject). That endpoint is the `setEndpoint()` value, else the one the AWS SDK configures by itself from `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL` or `endpoint_url` in the shared AWS config. A proxy or custom domain in front of R2 is not detected |
 
 **Cloudflare R2 and `$overwrite = false`.** On an R2 S3 API endpoint (detected as above), `copy()`, `move()`

@@ -32,7 +32,8 @@ use Aws\Exception\AwsException;
  *   part, list the parts uploaded so far, complete, abort.
  * - upload() of a local file larger than one PutObject allows (5 GiB): streamed as a multipart
  *   upload (see setMultipartThreshold()).
- * - Removal of every version of one key on a versioned bucket (deleteAllVersions()).
+ * - Removal of every version of one key on a versioned bucket, confirmed by listing the key
+ *   again (deleteAllVersions()).
  * - Downloads bounded by a byte limit (download()'s $maxBytes).
  * - A hardened connection: no HTTP redirect followed (setFollowRedirects()), and the connection
  *   pinned to addresses the caller vetted (setPinnedAddresses()).
@@ -165,6 +166,18 @@ class S3Storage
      * to 1000 keys: 100 million keys).
      */
     private const DEFAULT_MAX_LIST_PAGES = 100000;
+
+    /**
+     * MaxKeys of deleteAllVersions()'s ListObjectVersions requests: S3's default and largest page,
+     * sent explicitly, so a page holding more entries than this is a server that did not honour it.
+     */
+    private const VERSION_LIST_MAX_KEYS = 1000;
+
+    /**
+     * The listings deleteAllVersions() makes after its deletion pass, each from the start of the key,
+     * to confirm that nothing of it is left; past the last one it returns false.
+     */
+    private const VERSION_DELETE_CONFIRMATIONS = 3;
 
     /**
      * Bucket-name suffixes the SDK's endpoint rules send somewhere other than the bucket of the
@@ -1119,8 +1132,8 @@ class S3Storage
     }
 
     /**
-     * Caps the pages one listing call follows: list(), delete($recursive = true) and
-     * deleteAllVersions(). A service that keeps answering "truncated" with a new marker would
+     * Caps the pages one listing call follows: list(), delete($recursive = true) and each listing
+     * of deleteAllVersions(). A service that keeps answering "truncated" with a new marker would
      * otherwise keep the loop going for ever. Past the cap the call stops and returns false, with
      * getLastError() saying so — never a partial result presented as complete. (delete() and
      * deleteAllVersions() have deleted what they listed by then; call them again to go on.)
@@ -2623,18 +2636,31 @@ class S3Storage
      *   compared with $key byte for byte, and only equal keys are deleted. "a.pdf" never touches
      *   "a.pdf.bak" or "a.pdf/x". No extension is required (unlike delete()), and the key is used
      *   verbatim.
-     * - The listing is followed page by page while it is still on $key: S3 lists keys in
-     *   ascending order and $key comes before every longer key that starts with it, so a page
-     *   whose NextKeyMarker is another key means none of $key's versions are left to list. Each
-     *   page's versions are removed with DeleteObjects (VersionId per entry, at most 1000 per
-     *   request). A version marker already followed, and more than getMaxListPages() pages (see
-     *   setMaxListPages()), stop it with false.
+     * - The listing (MaxKeys 1000) is followed page by page while it is still on $key: S3 lists
+     *   keys in ascending order and $key comes before every longer key that starts with it, so a
+     *   page whose NextKeyMarker is another key means none of $key's versions are left to list.
+     *   Each page's versions are removed with DeleteObjects (VersionId per entry, at most 1000 per
+     *   request). A version marker already followed, and more than getMaxListPages() pages in one
+     *   listing (see setMaxListPages()), stop it with false.
+     * - Confirmed before true: after a listing that deleted anything, the key is listed again from
+     *   the start, and whatever that listing still shows is deleted and listed again, up to 3
+     *   confirmation listings. Only a listing that finds no version or delete marker of $key
+     *   returns true; one still finding some after the third confirmation returns false
+     *   (getLastError() says how many; call it again to go on).
+     * - A page with more entries than the 1000 asked is never read as the last one, whatever its
+     *   IsTruncated says: its versions are deleted (1000 per request) and the next listing decides.
+     *   S3Mock 5.2.3 answers MaxKeys + 1 versions (delete markers besides) and IsTruncated=false
+     *   while more remain, so there each listing removes about one page; a key that needs more
+     *   listings than the confirmations allow returns false. A listing with a page that long never
+     *   confirms, even with nothing of $key on it.
+     * - An entry of $key listed without a VersionId cannot be deleted by version: false.
      * - Versions that S3 refuses to delete (Object Lock retention or legal hold, MFA delete,
-     *   AccessDenied) are counted: the rest are still deleted, then the call returns false and
-     *   getLastError() gives the number left and the first refusal. Not atomic.
+     *   AccessDenied) are counted: the rest of that listing is still deleted, then the call
+     *   returns false (with no confirmation listing) and getLastError() gives the number left and
+     *   the first refusal. Not atomic.
      * - On an unversioned bucket the object is listed with VersionId "null" and deleted the same
-     *   way. A key with no version at all returns true (nothing to delete). A version written
-     *   while this runs may survive it.
+     *   way. A key with no version at all returns true after one listing (nothing to delete). A
+     *   version written after the last listing survives it.
      * - Needs s3:ListBucketVersions and s3:DeleteObjectVersion. A service that does not implement
      *   ListObjectVersions (Cloudflare R2, which has no versioning) makes this return false: use
      *   delete() there.
@@ -2642,7 +2668,8 @@ class S3Storage
      * @param string $key    Exact object key; must not be ''.
      * @param string $bucket Bucket name (optional; uses the class default bucket if empty).
      *
-     * @return bool True when no version of $key is left (or in no‑op); false on error (getLastError()).
+     * @return bool True when a listing of $key found no version left (or in no‑op); false on error
+     *              or when that cannot be confirmed (getLastError()).
      */
     public static function deleteAllVersions(string $key, string $bucket = ''): bool
     {
@@ -2662,85 +2689,118 @@ class S3Storage
             $deleted = 0;
             $failed = 0;
             $firstFailure = null;
-            $versionMarker = null;
-            $pages = 0;
-            $markers = [];
 
-            do {
-                $args = ['Bucket' => $bucket, 'Prefix' => $key];
-                if ($versionMarker !== null) {
-                    $args['KeyMarker'] = $key;
-                    $args['VersionIdMarker'] = $versionMarker;
-                }
-                $page = $client->listObjectVersions($args);
-                $pages++;
+            // Listing 0 is the deletion pass; listings 1 to VERSION_DELETE_CONFIRMATIONS confirm it.
+            for ($listing = 0; ; $listing++) {
+                $found = 0;       // entries of $key this listing returned (each one sent for deletion)
+                $longestPage = 0; // the most entries, of any key, on one page of this listing
+                $versionMarker = null;
+                $pages = 0;
+                $markers = [];
 
-                $batch = [];
-                foreach (['Versions', 'DeleteMarkers'] as $list) {
-                    foreach ($page[$list] ?? [] as $entry) {
-                        $versionId = $entry['VersionId'] ?? null;
-                        if (($entry['Key'] ?? null) === $key && is_string($versionId) && $versionId !== '') {
-                            $batch[] = ['Key' => $key, 'VersionId' => $versionId];
+                do {
+                    $args = ['Bucket' => $bucket, 'Prefix' => $key, 'MaxKeys' => self::VERSION_LIST_MAX_KEYS];
+                    if ($versionMarker !== null) {
+                        $args['KeyMarker'] = $key;
+                        $args['VersionIdMarker'] = $versionMarker;
+                    }
+                    $page = $client->listObjectVersions($args);
+                    $pages++;
+
+                    $entries = 0;
+                    $withoutVersionId = false;
+                    $batch = [];
+                    foreach (['Versions', 'DeleteMarkers'] as $list) {
+                        foreach ($page[$list] ?? [] as $entry) {
+                            $entries++;
+                            if (($entry['Key'] ?? null) !== $key) {
+                                continue;
+                            }
+                            $versionId = $entry['VersionId'] ?? null;
+                            if (is_string($versionId) && $versionId !== '') {
+                                $batch[] = ['Key' => $key, 'VersionId' => $versionId];
+                            } else {
+                                $withoutVersionId = true;
+                            }
                         }
                     }
-                }
+                    $longestPage = max($longestPage, $entries);
+                    $found += count($batch);
 
-                foreach (array_chunk($batch, 1000) as $chunk) {
-                    // Quiet: the response lists only the versions that FAILED.
-                    $result = $client->deleteObjects([
-                        'Bucket' => $bucket,
-                        'Delete' => ['Objects' => $chunk, 'Quiet' => true],
-                    ]);
+                    foreach (array_chunk($batch, 1000) as $chunk) {
+                        // Quiet: the response lists only the versions that FAILED.
+                        $result = $client->deleteObjects([
+                            'Bucket' => $bucket,
+                            'Delete' => ['Objects' => $chunk, 'Quiet' => true],
+                        ]);
 
-                    $errors = $result['Errors'] ?? [];
-                    $failed += count($errors);
-                    $deleted += count($chunk) - count($errors);
-                    if ($firstFailure === null && $errors !== []) {
-                        $firstFailure = $errors[0];
+                        $errors = $result['Errors'] ?? [];
+                        $failed += count($errors);
+                        $deleted += count($chunk) - count($errors);
+                        if ($firstFailure === null && $errors !== []) {
+                            $firstFailure = $errors[0];
+                        }
                     }
-                }
 
-                $previous = $versionMarker;
-                $versionMarker = null;
-                if (!empty($page['IsTruncated'])) {
-                    $nextKey = $page['NextKeyMarker'] ?? null;
-                    $nextVersion = $page['NextVersionIdMarker'] ?? null;
-                    if (!is_string($nextKey) || $nextKey === '') {
-                        self::$lastError = "[AWS S3] deleteAllVersions(): The version listing of '{$key}' in bucket '{$bucket}' is truncated but carries no NextKeyMarker; stopped after deleting {$deleted} version(s).";
+                    // Skipping it would let a listing that still shows $key confirm that nothing is left.
+                    if ($withoutVersionId) {
+                        self::$lastError = "[AWS S3] deleteAllVersions(): The version listing of '{$key}' in bucket '{$bucket}' returned an entry of it without a VersionId, which cannot be deleted by version; stopped after deleting {$deleted} version(s).";
                         return false;
                     }
-                    if ($nextKey === $key) {
-                        // More of $key's versions may follow. A marker that does not move would loop.
-                        if (!is_string($nextVersion) || $nextVersion === '' || $nextVersion === $previous) {
-                            self::$lastError = "[AWS S3] deleteAllVersions(): The version listing of '{$key}' in bucket '{$bucket}' is truncated but cannot be continued; stopped after deleting {$deleted} version(s).";
+
+                    $previous = $versionMarker;
+                    $versionMarker = null;
+                    if (!empty($page['IsTruncated'])) {
+                        $nextKey = $page['NextKeyMarker'] ?? null;
+                        $nextVersion = $page['NextVersionIdMarker'] ?? null;
+                        if (!is_string($nextKey) || $nextKey === '') {
+                            self::$lastError = "[AWS S3] deleteAllVersions(): The version listing of '{$key}' in bucket '{$bucket}' is truncated but carries no NextKeyMarker; stopped after deleting {$deleted} version(s).";
                             return false;
                         }
-                        $stop = self::listingCannotContinue('deleteAllVersions', "the versions of '{$key}' in bucket '{$bucket}'", $pages, $nextVersion, $markers);
-                        if ($stop !== null) {
-                            self::$lastError = "{$stop} {$deleted} version(s) were deleted.";
-                            return false;
+                        if ($nextKey === $key) {
+                            // More of $key's versions may follow. A marker that does not move would loop.
+                            if (!is_string($nextVersion) || $nextVersion === '' || $nextVersion === $previous) {
+                                self::$lastError = "[AWS S3] deleteAllVersions(): The version listing of '{$key}' in bucket '{$bucket}' is truncated but cannot be continued; stopped after deleting {$deleted} version(s).";
+                                return false;
+                            }
+                            $stop = self::listingCannotContinue('deleteAllVersions', "the versions of '{$key}' in bucket '{$bucket}'", $pages, $nextVersion, $markers);
+                            if ($stop !== null) {
+                                self::$lastError = "{$stop} {$deleted} version(s) were deleted.";
+                                return false;
+                            }
+                            $versionMarker = $nextVersion;
                         }
-                        $versionMarker = $nextVersion;
                     }
+                } while ($versionMarker !== null);
+
+                if ($failed > 0) {
+                    // The failure fields are the service's text: escaped, getLastError() goes to logs.
+                    self::$lastError = sprintf(
+                        "[AWS S3] deleteAllVersions(): %d version(s) of '%s' in bucket '%s' could NOT be deleted (%d were); first failure: version '%s' — %s: %s",
+                        $failed,
+                        $key,
+                        $bucket,
+                        $deleted,
+                        addcslashes((string) ($firstFailure['VersionId'] ?? '?'), "\0..\37\177"),
+                        addcslashes((string) ($firstFailure['Code'] ?? '?'), "\0..\37\177"),
+                        addcslashes((string) ($firstFailure['Message'] ?? ''), "\0..\37\177")
+                    );
+                    return false;
                 }
-            } while ($versionMarker !== null);
 
-            if ($failed > 0) {
-                // The failure fields are the service's text: escaped, getLastError() goes to logs.
-                self::$lastError = sprintf(
-                    "[AWS S3] deleteAllVersions(): %d version(s) of '%s' in bucket '%s' could NOT be deleted (%d were); first failure: version '%s' — %s: %s",
-                    $failed,
-                    $key,
-                    $bucket,
-                    $deleted,
-                    addcslashes((string) ($firstFailure['VersionId'] ?? '?'), "\0..\37\177"),
-                    addcslashes((string) ($firstFailure['Code'] ?? '?'), "\0..\37\177"),
-                    addcslashes((string) ($firstFailure['Message'] ?? ''), "\0..\37\177")
-                );
-                return false;
+                // Done only when a whole listing showed nothing of $key, on pages no longer than asked:
+                // a longer page proves the server ignored MaxKeys, so its IsTruncated=false proves nothing.
+                if ($found === 0 && $longestPage <= self::VERSION_LIST_MAX_KEYS) {
+                    return true;
+                }
+
+                if ($listing === self::VERSION_DELETE_CONFIRMATIONS) {
+                    self::$lastError = $found > 0
+                        ? "[AWS S3] deleteAllVersions(): Versions of '{$key}' in bucket '{$bucket}' were still listed after " . self::VERSION_DELETE_CONFIRMATIONS . " confirmation listings ({$found} in the last one, deleted again but not confirmed gone); stopped after deleting {$deleted} version(s). Call it again to go on."
+                        : "[AWS S3] deleteAllVersions(): The version listing of '{$key}' in bucket '{$bucket}' returned a page of {$longestPage} entries, more than the " . self::VERSION_LIST_MAX_KEYS . " asked (MaxKeys), so it cannot confirm that no version is left; stopped after deleting {$deleted} version(s).";
+                    return false;
+                }
             }
-
-            return true;
         } catch (AwsException $e) {
             self::$lastError = "[AWS S3] deleteAllVersions(): Error deleting the versions of '{$key}' from bucket '{$bucket}': " . self::awsErrorMessage($e);
             return false;
