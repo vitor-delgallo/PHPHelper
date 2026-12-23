@@ -2719,6 +2719,25 @@ class Security {
         // parser substitutes for NUL in most contexts anyway.
         $data = str_replace("\0", "\u{FFFD}", $data);
 
+        // Rebuilt from the ROOT, not from the first <body>: after a literal "</body></html>" libxml
+        // nests the rest of the input in a second <html>/<body>, which reading only the first body
+        // silently discarded. <html>/<body> are not allow-listed, so they unwrap; <head> (our own
+        // wrapper's) is a dropped subtree.
+        $root = self::parseHtmlBody($data);
+
+        return $root === null ? self::xssEscape($data) : self::xssSanitizeNode($root);
+    }
+
+    /**
+     * Parses an HTML fragment with libxml, for the sanitizers to rebuild.
+     *
+     * @param string $data Valid UTF-8 with no NUL byte
+     * @return \DOMElement|null The root (<html>) element, or null when libxml lost part of the
+     *                          text: elements nested deeper than it follows (about 250), a text
+     *                          node over 10.000.000 bytes, or a quote never closed inside a tag,
+     *                          which swallows everything after it
+     */
+    private static function parseHtmlBody(string $data): ?\DOMElement {
         $document = new \DOMDocument();
 
         // Hostile input is expected to be malformed; libxml must not emit warnings for it. Restore
@@ -2761,15 +2780,7 @@ class Security {
         libxml_clear_errors();
         libxml_use_internal_errors($previousErrorMode);
 
-        if (!$loaded || $fatalParseError || $document->documentElement === null) {
-            return self::xssEscape($data);
-        }
-
-        // Rebuilt from the ROOT, not from the first <body>: after a literal "</body></html>" libxml
-        // nests the rest of the input in a second <html>/<body>, which reading only the first body
-        // silently discarded. <html>/<body> are not allow-listed, so they unwrap; <head> (our own
-        // wrapper's) is a dropped subtree.
-        return self::xssSanitizeNode($document->documentElement);
+        return $loaded && !$fatalParseError ? $document->documentElement : null;
     }
 
     /**
@@ -3052,6 +3063,311 @@ class Security {
         }
 
         return $input;
+    }
+
+    /**
+     * What cleanRichText() keeps by default — and the MOST a caller can ask it to keep, classes
+     * apart: every attribute and style here has a check of its own value (richTextAttribute(),
+     * RICH_TEXT_STYLES), and no element here is parsed under other rules (see the mXSS argument of
+     * xssCleanRecursive()). Adding to it is a change to this class, with its tests.
+     *
+     *  - elements: element => attributes kept on it. "input" is only ever written as a disabled
+     *    checkbox (a task list); "a" only with an address, and always with a safe rel.
+     *  - styles: CSS properties kept in a "style" attribute.
+     *  - classes: element => class names kept on it. None by default.
+     *  - schemes: what the address of a link may start with. A relative address is not kept.
+     *
+     * @var array{elements: array<string, string[]>, styles: string[], classes: array<string, string[]>, schemes: string[]}
+     */
+    public const RICH_TEXT_ALLOWED = [
+        'elements' => [
+            'a' => ['href', 'style'], 'b' => ['style'], 'blockquote' => ['style'], 'br' => [],
+            'caption' => ['style'], 'code' => ['style'], 'del' => ['style'],
+            'div' => ['align', 'style'], 'em' => ['style'], 'font' => ['color', 'style'],
+            'h1' => ['align', 'style'], 'h2' => ['align', 'style'], 'h3' => ['align', 'style'],
+            'h4' => ['align', 'style'], 'h5' => ['align', 'style'], 'h6' => ['align', 'style'],
+            'hr' => [], 'i' => ['style'], 'input' => [], 'ins' => ['style'], 'li' => ['style'],
+            'mark' => ['style'], 'ol' => ['style'], 'p' => ['align', 'style'], 'pre' => ['style'],
+            's' => ['style'], 'span' => ['style'], 'strike' => ['style'], 'strong' => ['style'],
+            'sub' => ['style'], 'sup' => ['style'], 'table' => ['style'], 'tbody' => [],
+            'td' => ['align', 'colspan', 'rowspan', 'style'], 'tfoot' => [],
+            'th' => ['align', 'colspan', 'rowspan', 'style'], 'thead' => [], 'tr' => ['style'],
+            'u' => ['style'], 'ul' => ['style'],
+        ],
+        'styles' => [
+            'color', 'background-color', 'text-align', 'font-weight', 'margin', 'margin-left',
+            'border', 'padding',
+        ],
+        'classes' => [],
+        'schemes' => ['http', 'https', 'mailto', 'tel'],
+    ];
+
+    /**
+     * A color cleanRichText() accepts: hex, rgb()/hsl() made of numbers only, or a plain word.
+     *
+     * @var string
+     */
+    private const RICH_TEXT_COLOR = '#[0-9a-f]{3,4}|#[0-9a-f]{6}|#[0-9a-f]{8}'
+        . '|(?:rgb|hsl)a?\([0-9.,%/ ]{5,60}\)|[a-z]{3,20}';
+
+    /**
+     * An indent cleanRichText() accepts: never negative, never larger than a page.
+     *
+     * @var string
+     */
+    private const RICH_TEXT_INDENT = '0|\d{1,3}(?:\.\d{1,3})?(?:px|pt)|\d{1,2}(?:\.\d{1,3})?(?:em|rem|%)';
+
+    /**
+     * The whole value each CSS property of RICH_TEXT_ALLOWED may have, lowercased and with single
+     * spaces. Nothing here can hold a url(), a var(), an escape, a comment or a quote. "margin",
+     * "border" and "padding" exist only in the shape browsers write for the "indent" command:
+     * <blockquote style="margin: 0 0 0 40px; border: none; padding: 0px;">.
+     *
+     * @var array<string, string>
+     */
+    private const RICH_TEXT_STYLES = [
+        'color' => self::RICH_TEXT_COLOR,
+        'background-color' => self::RICH_TEXT_COLOR,
+        'text-align' => 'left|right|center|justify|start|end',
+        'font-weight' => 'normal|bold|[1-9]00',
+        'margin' => '(?:0(?:px)? ){3}(?:' . self::RICH_TEXT_INDENT . ')',
+        'margin-left' => self::RICH_TEXT_INDENT,
+        'border' => 'none',
+        'padding' => '0(?:px)?',
+    ];
+
+    /**
+     * Elements cleanRichText() drops WITH their content, because it is not text of the document
+     * (code, a drawing, a fallback). Any other element it does not keep leaves its content behind.
+     *
+     * @var string[]
+     */
+    private const RICH_TEXT_DROPPED = [
+        'script', 'style', 'template', 'noscript', 'noembed', 'noframes', 'iframe', 'object',
+        'applet', 'svg', 'audio', 'video', 'canvas', 'select', 'datalist', 'title',
+    ];
+
+    /**
+     * Cleans the HTML of a rich text editor, keeping its formatting: headings, marks, colors,
+     * alignment, indents, lists, task lists, tables, quotes, code and links.
+     *
+     * An ALLOW-LIST, like xssCleanRecursive(): the text is parsed (DOMDocument) and rebuilt from
+     * the tree, so the output holds only what RICH_TEXT_ALLOWED names, each value checked. Use
+     * this one for a text that was formatted in an editor (it keeps styles and task lists, and
+     * never an image); xssCleanRecursive() stays as it was.
+     *
+     * ```php
+     * $clean = Security::cleanRichText($html);
+     * // The class your editor puts on a task list, and no link:
+     * $elements = array_diff_key(Security::RICH_TEXT_ALLOWED['elements'], ['a' => 1]);
+     * $clean = Security::cleanRichText($html, ['elements' => $elements, 'classes' => ['ul' => ['task-list']]]);
+     * ```
+     *
+     *  - What is not on the list leaves and its text stays, but for the elements whose content is
+     *    not text (RICH_TEXT_DROPPED). Comments and the doctype leave.
+     *  - A link needs an address with a scheme of the list; without one, only its text stays. A
+     *    kept link gets rel="noopener noreferrer", whatever it had.
+     *  - A checkbox is written disabled, with its mark: `<input type="checkbox" disabled="" checked="">`.
+     *    An editor that lets people tick it must enable it again when it opens the text.
+     *  - A style is read as "property: value;" pairs, and one that is not in the list or whose
+     *    value is not one the property may have (url(), var(), !important, an escape) leaves alone.
+     *  - STABLE: cleaning the result again, with the same arguments, returns it unchanged.
+     *  - Invalid UTF-8 becomes mbstring's substitute character ("?" unless changed); control
+     *    characters other than tab and line breaks leave.
+     *  - It refuses instead of cutting: a text over a limit, or with a quote never closed inside a
+     *    tag (which swallows the rest of the text), throws and nothing is returned.
+     *  - The output is safe as the CONTENT of an HTML element only — not inside an attribute, a
+     *    <script> or a <style>.
+     *
+     * @param string $html Untrusted HTML
+     * @param array $allowed Any of the keys of RICH_TEXT_ALLOWED, each replacing the default of
+     *                       that key. "elements", "styles" and "schemes" can only narrow it.
+     * @param int $maxBytes Most bytes accepted, for the text received and for the cleaned one. The
+     *                      worst input for libxml (one tag with thousands of attributes) costs the
+     *                      square of its size: under 1 s at the default, about 13 s at 400.000.
+     * @param int $maxDepth Most elements inside one another. libxml itself stops at about 250.
+     * @return string The cleaned HTML, "" when nothing is left
+     * @throws \InvalidArgumentException When $allowed asks for something outside RICH_TEXT_ALLOWED
+     * @throws \UnexpectedValueException When the text is refused: over $maxBytes or $maxDepth, or
+     *                                   too malformed. The message says which, and quotes nothing
+     * @throws \RuntimeException Without ext-dom
+     */
+    public static function cleanRichText(string $html, array $allowed = [], int $maxBytes = 100000, int $maxDepth = 100): string {
+        if (!class_exists(\DOMDocument::class)) {
+            throw new \RuntimeException('cleanRichText() needs ext-dom');
+        }
+
+        $allowed = self::richTextAllowed($allowed);
+        $html = mb_scrub($html, 'UTF-8');
+
+        // Taking an element out can leave a nesting the parser reads differently (a <p> inside a
+        // <p>), so the text is cleaned until a pass changes nothing: two passes for nearly all.
+        for ($pass = 0; $pass < 10; $pass++) {
+            if (strlen($html) > $maxBytes) {
+                throw new \UnexpectedValueException(sprintf('The rich text has %d bytes; the limit is %d', strlen($html), $maxBytes));
+            }
+
+            $html = preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', '', $html);
+            $root = self::parseHtmlBody($html) ?? throw new \UnexpectedValueException(
+                'The rich text cannot be read whole: a quote never closed inside a tag, or elements nested too deep'
+            );
+            // + 2: the <html> and <body> parseHtmlBody() wraps the text in.
+            $clean = self::richTextNode($root, $allowed, $maxDepth + 2);
+            if ($clean === $html) {
+                return $clean;
+            }
+            $html = $clean;
+        }
+
+        throw new \UnexpectedValueException('The rich text is too malformed to be cleaned');
+    }
+
+    /**
+     * Completes the caller's list with the defaults, refusing what cleanRichText() cannot check.
+     *
+     * @param array $allowed
+     * @return array{elements: array<string, string[]>, styles: string[], classes: array<string, string[]>, schemes: string[]}
+     * @throws \InvalidArgumentException
+     */
+    private static function richTextAllowed(array $allowed): array {
+        $refused = array_keys(array_diff_key($allowed, self::RICH_TEXT_ALLOWED));
+        foreach ($allowed['elements'] ?? [] as $tag => $attributes) {
+            $known = self::RICH_TEXT_ALLOWED['elements'][$tag] ?? null;
+            $refused = [...$refused, ...($known === null ? [$tag] : array_diff($attributes, $known))];
+        }
+        foreach (['styles', 'schemes'] as $key) {
+            $refused = [...$refused, ...array_diff($allowed[$key] ?? [], self::RICH_TEXT_ALLOWED[$key])];
+        }
+        if ($refused !== []) {
+            throw new \InvalidArgumentException('cleanRichText() cannot keep: ' . implode(', ', $refused));
+        }
+
+        return $allowed + self::RICH_TEXT_ALLOWED;
+    }
+
+    /**
+     * Rebuilds one parsed node: escaped text, or an element of the list with checked attributes.
+     *
+     * @param \DOMNode $node
+     * @param array $allowed From richTextAllowed()
+     * @param int $depth Levels of elements still accepted, this one included
+     * @return string
+     * @throws \UnexpectedValueException When the elements nest deeper than $depth
+     */
+    private static function richTextNode(\DOMNode $node, array $allowed, int $depth): string {
+        if ($node instanceof \DOMText) {
+            return self::richTextEscape($node->data);
+        }
+        $tag = strtolower($node->nodeName);
+        if (!($node instanceof \DOMElement) || in_array($tag, self::RICH_TEXT_DROPPED, true)) {
+            return '';
+        }
+        if ($depth < 1) {
+            throw new \UnexpectedValueException('The rich text has elements nested too deep');
+        }
+
+        $children = '';
+        foreach ($node->childNodes as $child) {
+            $children .= self::richTextNode($child, $allowed, $depth - 1);
+        }
+
+        if (!isset($allowed['elements'][$tag])) {
+            return $children;
+        }
+        if ($tag === 'input') {
+            return strtolower($node->getAttribute('type')) !== 'checkbox' ? $children
+                : '<input type="checkbox" disabled=""' . ($node->hasAttribute('checked') ? ' checked=""' : '') . '>';
+        }
+
+        $attributes = [];
+        foreach ($node->attributes as $attribute) {
+            $name = strtolower($attribute->nodeName);
+            $value = self::richTextAttribute($tag, $name, $attribute->nodeValue ?? '', $allowed);
+            if ($value !== null) {
+                $attributes[$name] = " $name=\"" . str_replace('"', '&quot;', self::richTextEscape($value)) . '"';
+            }
+        }
+        if ($tag === 'a') {
+            if (!isset($attributes['href'])) {
+                return $children;
+            }
+            $attributes['href'] .= ' rel="noopener noreferrer"';
+        }
+
+        $html = "<$tag" . implode('', $attributes) . '>';
+
+        return in_array($tag, self::XSS_VOID_ELEMENTS, true) ? $html : "$html$children</$tag>";
+    }
+
+    /**
+     * Escapes text for element content the way a browser writes innerHTML, so a text that needed no
+     * cleaning comes back as the editor produced it. An attribute value needs its quotes escaped too.
+     *
+     * @param string $text
+     * @return string
+     */
+    private static function richTextEscape(string $text): string {
+        return strtr($text, ['&' => '&amp;', '<' => '&lt;', '>' => '&gt;', "\u{A0}" => '&nbsp;']);
+    }
+
+    /**
+     * Checks one attribute of an element cleanRichText() keeps.
+     *
+     * @param string $tag
+     * @param string $name Lowercased
+     * @param string $value Decoded by the parser
+     * @param array $allowed From richTextAllowed()
+     * @return string|null The value to write; null when the attribute must leave
+     */
+    private static function richTextAttribute(string $tag, string $name, string $value, array $allowed): ?string {
+        if ($name === 'class') {
+            $classes = array_intersect(preg_split('/\s+/', $value), $allowed['classes'][$tag] ?? []);
+
+            return $classes === [] ? null : implode(' ', array_unique($classes));
+        }
+        if (!in_array($name, $allowed['elements'][$tag], true)) {
+            return null;
+        }
+
+        $value = trim($value);
+        $valid = match ($name) {
+            // The scheme is the text before the first ":", exactly as written. A browser also reads
+            // one hidden behind spaces or control characters, and that spelling is not on any list.
+            'href' => in_array(strtolower((string) strstr($value, ':', true)), $allowed['schemes'], true)
+                && !preg_match('/[\p{Cc}\p{Zl}\p{Zp}]/u', $value),
+            'style' => ($value = self::richTextStyle($value, $allowed['styles'])) !== '',
+            'color' => preg_match('~^(?:' . self::RICH_TEXT_COLOR . ')$~iD', $value) === 1,
+            'align' => in_array(strtolower($value), ['left', 'right', 'center', 'justify'], true),
+            'colspan', 'rowspan' => preg_match('/^[1-9]\d{0,2}$/D', $value) === 1,
+            default => false,
+        };
+
+        return $valid ? $value : null;
+    }
+
+    /**
+     * Keeps, of a style attribute, the allowed properties whose value is one they may have.
+     *
+     * Splitting on ";" and ":" is enough: whatever CSS syntax this misreads (a string, a comment,
+     * an escape) holds characters that no value of RICH_TEXT_STYLES has.
+     *
+     * @param string $style
+     * @param string[] $properties
+     * @return string "" when nothing is kept
+     */
+    private static function richTextStyle(string $style, array $properties): string {
+        $kept = [];
+        foreach (explode(';', strtolower($style)) as $declaration) {
+            [$property, $value] = explode(':', $declaration, 2) + [1 => ''];
+            $property = trim($property);
+            $value = trim(preg_replace('/\s+/', ' ', $value));
+            if (in_array($property, $properties, true)
+                && preg_match('~^(?:' . self::RICH_TEXT_STYLES[$property] . ')$~D', $value)) {
+                $kept[$property] = "$property: $value;";
+            }
+        }
+
+        return implode(' ', $kept);
     }
 
     /**

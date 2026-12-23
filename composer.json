@@ -30,7 +30,7 @@
     "ext-curl": "Necessário para chamadas HTTP externas (HTTP::callWebService)",
     "ext-simplexml": "Necessário para manipulação de XML (Parser, Validator::validateXml)",
     "ext-openssl": "Necessário para a criptografia de Security",
-    "ext-dom": "Necessário para manipular XML/DOM (Security::xssCleanRecursive, Parser, Mailer)",
+    "ext-dom": "Necessário para manipular XML/DOM (Security::xssCleanRecursive e cleanRichText, Parser, Mailer)",
     "ext-ctype": "Necessário para validações de tipo (Validator::isHex, S3Storage)",
     "ext-zip": "Necessário para manipulação de arquivos zip (File)",
     "ext-libxml": "Necessário para parsing de XML",

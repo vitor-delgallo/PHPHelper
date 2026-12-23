@@ -20,7 +20,7 @@ container, no configuration file.
   formatting, pt-BR date texts, Windows-1252 CSV files.
 - 🧩 **Pay for what you use** — PHPMailer, PhpSpreadsheet, the AWS SDK and aes-bridge are only
   needed by the class that uses them.
-- 🧪 **Tested** — about 3,700 PHPUnit tests, run on Windows and Linux.
+- 🧪 **Tested** — about 4,000 PHPUnit tests, run on Windows and Linux.
 
 ---
 
@@ -39,7 +39,7 @@ container, no configuration file.
 | `Parser` | Conversions: array ↔ XML/object, JSON extraction, canonical JSON (RFC 8785), base64/base64url, base32 (RFC 4648), hex/binary, booleans, text lines |
 | `RateLimiter` | Hits per bucket in fixed windows, in keyed files (no database) or in Redis for several servers (`RedisRateLimitStore`, atomic Lua); IPv6 counted by /64, networks by /24 and /48 |
 | `S3Storage` | Upload (multipart above 5 GiB), download (optionally bounded by a byte limit), copy, move, delete (or delete every version of a key), list and find objects on Amazon S3 or an S3-compatible endpoint (Cloudflare R2, MinIO …); presigned GET/PUT URLs (the PUT can bind its Content-Type), multipart uploads whose parts the client sends, user metadata; a hardened connection — no redirect followed, pinned to vetted addresses, time-bounded requests (S3 Express directory buckets and S3 on Outposts aliases are not supported) |
-| `Security` | Field, file and string encryption, key generation and rotation, subkeys, blind-index hashes, signed form tokens, signed expiring tokens (verifiable in JavaScript), session-bound CSRF tokens, opaque API tokens with a checksum, numeric and recovery codes, TOTP (RFC 6238), webhook signatures (Standard Webhooks), PKCE (RFC 7636), passwords (Argon2id, tunable costs, rehash check), XSS sanitizing, input filtering |
+| `Security` | Field, file and string encryption, key generation and rotation, subkeys, blind-index hashes, signed form tokens, signed expiring tokens (verifiable in JavaScript), session-bound CSRF tokens, opaque API tokens with a checksum, numeric and recovery codes, TOTP (RFC 6238), webhook signatures (Standard Webhooks), PKCE (RFC 7636), passwords (Argon2id, tunable costs, rehash check), XSS sanitizing, cleaning of rich text editor HTML (colors, alignment, task lists), input filtering |
 | `Spreadsheet` | Reads `.xlsx` / `.xls` / `.ods` / `.csv` / `.html` into arrays |
 | `SQL` | Literal escaping and batched MySQL `INSERT … ON DUPLICATE KEY UPDATE` builder |
 | `Str` | Multibyte-safe string helpers: accents, casing, substrings, occurrences, random keys and GUIDs, e-mail addresses redacted from log text |
@@ -57,7 +57,7 @@ container, no configuration file.
 | Dependency | Needed by |
 |---|---|
 | `ext-openssl` | `Security` encryption (and `SQL::encryptDataDB`, which delegates to it) |
-| `ext-dom`, `ext-libxml`, `ext-simplexml` | `Security::xssCleanRecursive`, `Parser` XML helpers, `Validator::validateXml`, `Mailer` embedded images |
+| `ext-dom`, `ext-libxml`, `ext-simplexml` | `Security::xssCleanRecursive` and `cleanRichText`, `Parser` XML helpers, `Validator::validateXml`, `Mailer` embedded images |
 | `ext-curl` | `HTTP::callWebService`, the default lookup of `Validator::isPasswordPwned` |
 | `ext-zip` | `File` zip/unzip helpers |
 | `ext-ctype` | `Validator::isHex` (falls back to a regex without it), `S3Storage` mode parsing |
@@ -155,6 +155,10 @@ Security::verifyPassword($password, $stored);                      // true
 // XSS: allowlist sanitizer, walks arrays and plain objects
 Security::xssCleanRecursive(['bio' => '<b>hi</b><img src=x onerror=alert(1)>']);
 // ['bio' => '<b>hi</b><img src="x" />']
+
+// The HTML of a rich text editor: keeps colors, alignment, indents and task lists; never an image
+Security::cleanRichText('<p style="text-align: center; position: fixed">a <a href="https://b.example">b</a><img src=x></p>');
+// '<p style="text-align: center;">a <a href="https://b.example" rel="noopener noreferrer">b</a></p>'
 ```
 
 A plain 32-byte string works wherever a `Keyring` does. Read **[`SECURITY.md`](SECURITY.md)** before

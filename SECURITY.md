@@ -614,6 +614,25 @@ Argon2id via `password_hash`/`password_verify`. Never use the encryption helpers
 - **XSS** — `Security::xssCleanRecursive` is a DOM-based **allowlist** sanitizer (elements,
   attributes and URL schemes). Array keys and private/protected object state are not walked;
   escape them on output.
+- **Rich text** — `Security::cleanRichText` is the allowlist for the HTML of an editor, where the
+  formatting must survive. The most it keeps is the public constant `Security::RICH_TEXT_ALLOWED`; a
+  caller narrows the elements, attributes, styles and schemes, and adds only class names. Asking for
+  anything else throws, because nothing there would check its value.
+  - Styles are kept by property, each with the whole value it may have: colors, `text-align`,
+    `font-weight` and indents. No `url()`, `var()`, `!important`, escape, position, size or negative
+    margin gets through.
+  - A link keeps an `http`, `https`, `mailto` or `tel` address and gets `rel="noopener noreferrer"`;
+    with any other address, a relative one included, only its text stays. A checkbox is written
+    `disabled`. Images, media, SVG, forms, scripts, events, `id`, `data-*` and comments leave.
+  - The result is stable: cleaned again with the same arguments, it does not change.
+  - It refuses with `\UnexpectedValueException` instead of cutting: over `$maxBytes` (100,000 by
+    default, for the text received and for the cleaned one), nested over `$maxDepth` (100), or with a
+    quote never closed inside a tag. **Raise `$maxBytes` with care**: one tag with thousands of
+    attributes costs libxml the square of the size (measured on 2.11.9: under 1 s at 100 KB, 13 s at
+    400 KB). `xssCleanRecursive` has no size limit, so bound its input before calling it.
+  - It parses with `DOMDocument`, not PHP 8.4's `Dom\HTMLDocument`: that one builds the tree HTML5
+    asks for, where unclosed formatting is reopened in every paragraph — 9.5 KB of input became
+    642,000 nodes and 245 MB.
 - **Files** — `File::unzipFile` rejects zip-slip entries, refuses to write through links inside the
   destination (re-checked, uncached, right before each write and rename), verifies each entry's
   CRC, and refuses a second entry that lands on a file it already wrote — by device + inode, so a
