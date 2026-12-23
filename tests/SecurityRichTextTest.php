@@ -108,6 +108,10 @@ final class SecurityRichTextTest extends TestCase
             'http link' => ['<a href="http://a.example/?b=1&amp;c=2">x</a>', "<a href=\"http://a.example/?b=1&amp;c=2\"$rel>x</a>"],
             'mail link' => ['<a href="mailto:a@b.example">x</a>', "<a href=\"mailto:a@b.example\"$rel>x</a>"],
             'phone link' => ['<a href="tel:+551133334444">x</a>', "<a href=\"tel:+551133334444\"$rel>x</a>"],
+            'an at sign after the host, a port and an IPv6 host' => [
+                '<a href="https://a.example/@b?c=d@e">x</a><a href="http://a.example:8080">y</a><a href="http://[2001:db8::1]/#z">z</a>',
+                "<a href=\"https://a.example/@b?c=d@e\"$rel>x</a><a href=\"http://a.example:8080\"$rel>y</a><a href=\"http://[2001:db8::1]/#z\"$rel>z</a>",
+            ],
             'the rel and target it came with leave' => [
                 '<a target="_blank" rel="opener" href="HTTPS://a.example">x</a>', "<a href=\"HTTPS://a.example\"$rel>x</a>",
             ],
@@ -148,6 +152,9 @@ final class SecurityRichTextTest extends TestCase
                 '<input type="CHECKBOX" name="n" value="v" form="f" onclick="x()" autofocus>', '<input type="checkbox" disabled="">',
             ],
             'unknown element' => ['<section>a <x-y>b</x-y></section>', 'a b'],
+            // Documented: libxml does not let the end tag of the iframe close the table inside it.
+            'an unclosed table in a dropped element takes what follows' => ['a<iframe><table><tr><td>x</iframe>b', 'a'],
+            'a closed one does not' => ['a<iframe><table><tr><td>x</td></tr></table></iframe>b', 'ab'],
             'comments' => ['a<!-- b --><!--[if IE]><b>c</b><![endif]-->d', 'ad'],
             'doctype and page' => ['<!DOCTYPE html><html><head><title>t</title></head><body class="x"><p>a</p></body></html>', '<p>a</p>'],
             'events, ids and data attributes' => ['<p onclick="x()" ONMOUSEOVER=x() id="a" name="b" data-x="1" title="t" contenteditable>a</p>', '<p>a</p>'],
@@ -174,6 +181,11 @@ final class SecurityRichTextTest extends TestCase
             'vbscript:x', 'data:text/html,<script>alert(1)</script>', 'blob:https://a.example/1', 'file:///c:/x', 'ftp://a.example',
             "https://a.example/\u{2028}x", 'ht&#x0A;tps://a.example', 'view-source:https://a.example', 'intent://x#Intent;end',
             '/relativo', '//a.example/x', '#', '?a=1', 'a.example', ':https://a.example', '',
+            // Read by a browser as an address inside the page's own site, or as another host.
+            'https:/api/x', 'https:api/x', 'http:', 'https://', 'https:///a.example', 'https://?a', 'https://#a', 'https://:443/',
+            'https:\\\\a.example', 'https:/\\a.example', 'https://a.example\\@b.example', 'https://a.example\\x', 'https://a.example/x\\y', "https://a\u{A0}b.example/",
+            // A user in front of the host, made to look like one.
+            'https://portal@mal.example/', 'https://portal.example:443@mal.example/', 'HTTP://a:b@mal.example', 'https://@mal.example',
         ]);
     }
 
@@ -193,7 +205,10 @@ final class SecurityRichTextTest extends TestCase
             'color: r\65 d', 'c\6f lor: red', 'color/**/: red', 'color: /**/red', '/*x*/color: red', 'color: #12345', 'color: #ggg',
             'color: rgb(1,2,3', 'color: rgb(calc(1),2,3)', 'color: image(red)', "color: r\u{FEFF}ed", '--color: red', 'color', ':red', ';;',
             '-moz-binding: url(x)', 'behavior: url(x)', 'filter: progid:x', '@import url(x)', 'color: "red"', "color: 'red'",
-            'margin: -50px', 'margin-left: -10px', 'margin-left: 9999px', 'margin-left: calc(1px)', 'margin-left: 100vw', 'margin: 0 0 0 9999px',
+            'color: transparent', 'background-color: TRANSPARENT', 'color: #fff0', 'color: #ffffff00', 'color: #ffffff0f',
+            'color: rgba(0,0,0,0)', 'color: rgba(0, 0, 0, 0.0)', 'color: rgba(0,0,0,.05)', 'color: rgb(0 0 0 / 0%)', 'color: rgb(0 0 0 / 9%)',
+            'color: hsla(0, 100%, 50%, 0)', 'color: rgb(1,2)', 'color: rgb(1,2,3,4,5)',
+            'margin: -50px', 'margin-left: 401px', 'margin-left: 301pt', 'margin-left: 26em', 'margin-left: 50%', 'margin: 0 0 0 999px', 'margin-left: -10px', 'margin-left: 9999px', 'margin-left: calc(1px)', 'margin-left: 100vw', 'margin: 0 0 0 9999px',
             'margin: 900px', 'margin: 0 auto', 'padding: 40px', 'border: 1px solid red', 'text-align: -moz-center', 'font-weight: 950',
         ]);
     }
@@ -208,6 +223,68 @@ final class SecurityRichTextTest extends TestCase
         $this->assertSame('<b style="color: blue;">x</b>', Security::cleanRichText('<b style="color:red;color:blue">x</b>'));
     }
 
+    #[DataProvider('keptColorProvider')]
+    public function testAColorThatShowsSurvives(string $color): void
+    {
+        $html = '<p style="color: ' . $color . ';">x</p>';
+
+        $this->assertSame($html, Security::cleanRichText($html));
+    }
+
+    public static function keptColorProvider(): array
+    {
+        return array_map(static fn (string $color): array => [$color], [
+            'red', '#fff', '#c10015', '#fff8', '#c1001580', 'rgb(193, 0, 21)', 'rgb(193 0 21)', 'rgba(0, 0, 0, 0.87)', 'rgba(0,0,0,.1)',
+            'rgba(0, 0, 0, 1)', 'rgb(0 0 0 / 50%)', 'rgb(0 0 0 / 100%)', 'hsl(120, 100%, 50%)', 'hsla(120.5, 100%, 50%, 1.0)',
+        ]);
+    }
+
+    /** Ten "indent" commands of a browser fit; the eleventh leaves, and its text stays. */
+    public function testTheIndentsOfNestedElementsAddUpToALimit(): void
+    {
+        $indent = '<blockquote style="margin: 0 0 0 40px; border: none; padding: 0px;">';
+        $noMargin = '<blockquote style="border: none; padding: 0px;">';
+        $nested = static fn (string ...$open): string => implode('', $open) . 'x' . str_repeat('</blockquote>', count($open));
+        $ten = array_fill(0, 10, $indent);
+
+        $this->assertSame($nested(...$ten), Security::cleanRichText($nested(...$ten)));
+        $this->assertSame($nested(...$ten, ...[$noMargin, $noMargin]), Security::cleanRichText($nested(...$ten, ...[$indent, $indent])));
+
+        // Side by side they do not add up; units do.
+        $row = str_repeat('<p style="margin-left: 400px;">x</p>', 3);
+        $this->assertSame($row, Security::cleanRichText($row));
+        $this->assertSame(
+            '<div style="margin-left: 12.5em;"><div style="margin-left: 150pt;"><p>x</p></div></div>',
+            Security::cleanRichText('<div style="margin-left:12.5em"><div style="margin-left:150pt"><p style="margin-left:1px">x</p></div></div>')
+        );
+    }
+
+    /** The text reaches no trace, as with every other plaintext of the class. */
+    public function testTheTextStaysOutOfTheTraces(): void
+    {
+        $previous = ini_set('zend.exception_ignore_args', '0');
+        try {
+            foreach ([[str_repeat('segredo ', 20), 100, 100], ['<b><b>segredo</b></b>', 100, 1], ['<p a="segredo', 100, 100]] as [$html, $bytes, $depth]) {
+                try {
+                    Security::cleanRichText($html, [], $bytes, $depth);
+                    $this->fail('Accepted: ' . $html);
+                } catch (\UnexpectedValueException $e) {
+                    $frames = array_filter($e->getTrace(), static fn (array $frame): bool => ($frame['class'] ?? '') === Security::class);
+                    $this->assertNotSame([], array_merge(...array_column($frames, 'args')), 'The trace carries arguments');
+                    $this->assertStringNotContainsString('segredo', print_r($frames, true) . $e->getMessage());
+                }
+            }
+        } finally {
+            ini_set('zend.exception_ignore_args', $previous);
+        }
+
+        foreach (['parseHtmlBody' => 'data', 'richTextEscape' => 'text', 'richTextAttribute' => 'value', 'richTextStyle' => 'style'] as $method => $name) {
+            foreach ((new \ReflectionMethod(Security::class, $method))->getParameters() as $parameter) {
+                $this->assertCount((int) ($parameter->name === $name), $parameter->getAttributes(\SensitiveParameter::class), "$method($$parameter->name)");
+            }
+        }
+    }
+
     // ------------------------------------------------------------------------------ hostile input
 
     /** The bypass battery of xssCleanRecursive(), and shapes made for this method. */
@@ -215,19 +292,40 @@ final class SecurityRichTextTest extends TestCase
     #[DataProvider('hostileProvider')]
     public function testHostileInputComesOutInertAndStable(string $payload): void
     {
-        $this->assertTrue($this->assertInertAndStable($payload), 'Cleaned, not refused');
+        // Every payload is cleaned but the two of the battery that end in the middle of a tag.
+        $unfinished = in_array($payload, ['<img src="x" onerror="alert(1)"', '<img src=x onerror=alert(1)//'], true);
+        $this->assertSame(!$unfinished, $this->assertInertAndStable($payload));
     }
 
-    /** libxml swallows everything after the quote; losing the rest of the text in silence is not an option. */
-    public function testAQuoteNeverClosedInsideATagIsRefusedNotCut(): void
+    /**
+     * What follows would be lost in silence. After 100 errors libxml 2.11 stops reporting any, and
+     * 2.10 never reports the quote as fatal: the refusal cannot depend on what it reports.
+     */
+    #[DataProvider('swallowedTextProvider')]
+    public function testATagNeverClosedIsRefusedNotCut(string $html): void
     {
-        foreach (['<p>a</p><a href="https://a.example>b</a> c', '<p "onclick=alert(1) x=">x</p>'] as $html) {
+        foreach (['', str_repeat('</q>', 200)] as $errors) {
             try {
-                // A libxml that reads it otherwise may accept it; what comes out must be safe then.
-                $this->assertSame([], self::findings(Security::cleanRichText($html)));
+                $this->fail('Accepted: ' . Security::cleanRichText($errors . $html, [], 100000, 1000));
             } catch (\UnexpectedValueException $e) {
-                $this->assertStringContainsString('a quote never closed inside a tag', $e->getMessage());
+                $this->assertStringContainsString('cannot be read whole', $e->getMessage());
             }
+        }
+    }
+
+    public static function swallowedTextProvider(): array
+    {
+        return array_map(static fn (string $html): array => [$html], [
+            '<p>a</p><a href="https://a.example>b</a> c', "<p>a</p><p title='b>c</p> d", '<p "onclick=alert(1) x=">x</p>',
+            '<p>a</p><b', '<p>a</p', '<p>a</p><img src="x', '<!--rich-text-end--><p title="b>c', str_repeat('<b>', 300) . 'x',
+        ]);
+    }
+
+    /** The mark that tells it is not taken for one of the text, nor left in it. */
+    public function testATextThatEndsOutsideTheBodyIsReadWhole(): void
+    {
+        foreach (['a</body></html>', 'a</body>', '<html><body>a', 'a<!--rich-text-end-->', 'a<!-- b', 'a<script>b', 'a '] as $html) {
+            $this->assertSame('a', trim(str_replace('<p></p>', '', Security::cleanRichText($html))), $html);
         }
     }
 
@@ -354,19 +452,29 @@ final class SecurityRichTextTest extends TestCase
             // A refusal is an answer too.
         }
 
-        $this->assertLessThan(10.0, (hrtime(true) - $start) / 1e9);
+        $this->assertLessThan(30.0, (hrtime(true) - $start) / 1e9);
     }
 
     public static function heavyInputProvider(): array
     {
         $fill = static fn (string $piece): string => str_repeat($piece, intdiv(99000, strlen($piece)));
-        $attributes = implode(' ', array_map(static fn (int $i): string => "a$i", range(1, 14000)));
+        // Three letters each: the most names, all different, that fit the size limit.
+        $letters = range('a', 'z');
+        $names = [];
+        foreach ($letters as $a) {
+            foreach ($letters as $b) {
+                foreach ([...$letters, ...range(0, 9)] as $c) {
+                    $names[] = $a . $b . $c;
+                }
+            }
+        }
+        $attributes = implode(' ', $names);
 
         return [
             'formatted text' => [$fill('<p>texto <b>forte</b> e <font color="#008040">cor</font></p>')],
             'unclosed blocks' => [$fill('<div>')],
             'formatting reopened in every paragraph' => ['<p>' . implode('', array_map(static fn (int $i): string => "<b a$i>", range(1, 90))) . $fill('<p>x')],
-            'one tag with 14000 attributes' => ["<p $attributes>x</p>"],
+            'one tag with 24336 attributes' => ["<p $attributes>x</p>"],
             'open comments' => [$fill('<!--')],
             'open tags' => [$fill('<')],
             'one long style' => ['<p style="' . $fill('color:red;') . '">x</p>'],

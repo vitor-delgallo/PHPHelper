@@ -620,16 +620,32 @@ Argon2id via `password_hash`/`password_verify`. Never use the encryption helpers
   anything else throws, because nothing there would check its value.
   - Styles are kept by property, each with the whole value it may have: colors, `text-align`,
     `font-weight` and indents. No `url()`, `var()`, `!important`, escape, position, size or negative
-    margin gets through.
+    margin gets through, nor `transparent` or a color less than about a tenth opaque. The indents of
+    an element and of those around it add up to 400px at most; one past that leaves.
+    Nested lists and headings still grow by the page's own CSS (98 lists of 24px are 2,400px wide):
+    pass a smaller `$maxDepth` where that matters.
   - A link keeps an `http`, `https`, `mailto` or `tel` address and gets `rel="noopener noreferrer"`;
-    with any other address, a relative one included, only its text stays. A checkbox is written
-    `disabled`. Images, media, SVG, forms, scripts, events, `id`, `data-*` and comments leave.
+    with any other address, a relative one included, only its text stays. A web address must have
+    `//` and a host (`https:/x` is an address inside your own site), no `\` and no user before the
+    host (`https://bank.example@evil.example/`). A checkbox is written `disabled`. Images, media,
+    SVG, forms, scripts, events, `id`, `data-*` and comments leave.
   - The result is stable: cleaned again with the same arguments, it does not change.
   - It refuses with `\UnexpectedValueException` instead of cutting: over `$maxBytes` (100,000 by
     default, for the text received and for the cleaned one), nested over `$maxDepth` (100), or with a
-    quote never closed inside a tag. **Raise `$maxBytes` with care**: one tag with thousands of
-    attributes costs libxml the square of the size (measured on 2.11.9: under 1 s at 100 KB, 13 s at
-    400 KB). `xssCleanRecursive` has no size limit, so bound its input before calling it.
+    tag, or a quote inside one, never closed (it swallows the text after it).
+  - One loss it cannot refuse: an element dropped with its content (`iframe`, `noembed`, `noframes`,
+    `object`, `svg` …) that holds a table **never closed** takes the text after it too — libxml does
+    not let the end tag close the table. No editor writes that.
+  - **Give each field its own `$maxBytes`.** Formatted text is fast (99 KB in about 15 ms), but one
+    tag full of different attributes costs libxml the square of the size, and nothing short of
+    another parser tells it apart beforehand. Worst case measured (libxml 2.11.9, one desktop core):
+
+    | Limit | 10 KB | 20 KB | 40 KB | 64 KB | 100 KB (default) | 400 KB |
+    |---|---|---|---|---|---|---|
+    | Time | 0.01 s | 0.05 s | 0.2 s | 0.7 s | 1.7 s | 21 s |
+
+    20 KB is plenty for a note and 64 KB for a long document. `xssCleanRecursive` costs the same and
+    has no size limit: bound its input before calling it.
   - It parses with `DOMDocument`, not PHP 8.4's `Dom\HTMLDocument`: that one builds the tree HTML5
     asks for, where unclosed formatting is reopened in every paragraph — 9.5 KB of input became
     642,000 nodes and 245 MB.
