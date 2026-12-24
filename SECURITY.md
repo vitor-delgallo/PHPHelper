@@ -703,7 +703,12 @@ Argon2id via `password_hash`/`password_verify`. Never use the encryption helpers
 - **Headers/mail** — `URL::buildHttpHeaderArray` rejects CR/LF/NUL; `Validator::validateMail` and
   `Mailer` reject addresses carrying whitespace or control characters anywhere, ends included —
   every recipient list and the sender go through `validateMail()`, since PHPMailer would otherwise
-  trim and send; Mailer debug output goes to `error_log`, never to stdout, with the SMTP password
+  trim and send. The rule is `Validator::validateMail`'s, the same in both classes, and it also
+  refuses what SMTP's rules do not allow, and PHPMailer refuses to send to (a domain label with a
+  hyphen at an end, an underscore in the domain, a last label starting with a digit —
+  `user@192.168.0.1` without brackets —, more than 64 characters before the `@` or 254 in all), so
+  an address is not stored to be refused at every later send.
+  Mailer debug output goes to `error_log`, never to stdout, with the SMTP password
   masked, and `$configs` is a `#[\SensitiveParameter]` so an exception that escapes `sendMail`
   does not carry the password in its trace. The `$error` of a failed send is one line (a server's
   answer cannot plant line breaks in your log) with the password masked, but it can name the

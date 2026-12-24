@@ -92,27 +92,59 @@ class Validator {
     }
 
     /**
-     * Validates the SYNTAX of an email address (delegates to Mailer::validateMail()).
+     * Validates the SYNTAX of an email address, refusing what SMTP's rules do not allow, and
+     * PHPMailer refuses to send to. This is the library's one rule for it: Mailer::validateMail()
+     * answers the same.
      *
-     * This is a pattern check only. It does NOT verify that the domain resolves, that an MX
+     * This is a check of the form only. It does NOT verify that the domain resolves, that an MX
      * record exists, or that the mailbox can receive mail — a syntactically valid address may
-     * still be undeliverable. Do not treat a TRUE here as proof the address is real.
+     * still be undeliverable. Do not treat a TRUE here as proof the address is real; for the
+     * domain, see emailDomainReceivesMail().
      *
-     * Any whitespace or control character (CR, LF, TAB, NUL, DEL...) makes the address invalid,
-     * whatever the delegate's pattern says. "user@example.com\n" used to validate (a pattern
-     * ending in a bare '$' also matches before a trailing "\n") — a header-injection vector the
-     * moment the address is written into a To:/Reply-To: header — so this is checked here rather
-     * than left to the delegate's anchoring.
+     *   - Before the "@": 1 to 64 characters, letters, digits and !#$%&'*+-/=?^_`{|}~, with single
+     *     dots between them (RFC 5321, 4.5.3.1.1; RFC 5322, 3.2.3). The quoted form ("a b"@...) is
+     *     not accepted.
+     *   - The domain: two labels or more, each of 1 to 63 letters, digits and hyphens, with no
+     *     hyphen at its ends, the last one starting with a letter as every top-level domain does
+     *     (RFC 1123, 2.1; RFC 1035, 2.3.4) — or an IPv4 address in brackets,
+     *     "user@[192.168.0.1]"; without them it is refused, and so are leading zeros, which SMTP
+     *     allows and PHPMailer does not. An underscore is not a host name's.
+     *   - 254 characters in all: SMTP's path has 256, and its "<" and ">" take two (RFC 5321,
+     *     4.5.3.1.3; erratum 1690 of RFC 3696).
+     *
+     * A label ending in a hyphen, an underscore in the domain, a last label starting with a digit
+     * and the two lengths used to pass, so an address could be stored that PHPMailer refused at
+     * every later send. Whitespace and control characters (CR, LF, TAB, NUL, DEL...) are refused
+     * anywhere, the ends included: "user@example.com\n" in a To:/Reply-To: header is a header
+     * injection.
+     *
+     * An accented address is not accepted as typed: put its domain in punycode first
+     * (idn_to_ascii()).
      *
      * @param string|null $email The email address to validate. Null or "" returns FALSE.
      * @return bool TRUE if the address is syntactically valid, FALSE otherwise.
      */
     public static function validateMail(?string $email): bool {
-        if ($email === null || $email === '' || preg_match('/[\x00-\x20\x7F]/', $email) === 1) {
+        $at = strrpos($email ?? '', '@');
+        // $at is the length of the local part. The domain needs no limit of its own (253): with an
+        // "@" and one character before it, 254 in all leave it 252.
+        if ($at === false || $at > 64 || strlen($email) > 254) {
             return false;
         }
 
-        return Mailer::validateMail($email);
+        $atom = '[A-Za-z0-9_!#$%&\'*+\-\/=?^`{|}~]+';
+        if (preg_match('/^' . $atom . '(?:\.' . $atom . ')*$/D', substr($email, 0, $at)) !== 1) {
+            return false;
+        }
+
+        // A label is its first character and $rest; only the last one must start with a letter.
+        $rest = '(?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?';
+        $octet = '(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])';
+
+        return preg_match(
+            '/^(?:(?:[A-Za-z0-9]' . $rest . '\.)+[A-Za-z]' . $rest . '|\[(?:' . $octet . '\.){3}' . $octet . '\])$/D',
+            substr($email, $at + 1)
+        ) === 1;
     }
 
     /**

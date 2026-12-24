@@ -2295,6 +2295,12 @@ SINK;
             'no dot in domain' => ['x@b'],
             'leading hyphen'   => ['a@-b.com'],
             'double dot'       => ['a@b..com'],
+            // Pin that the rule is Validator's: these used to validate here, and PHPMailer refused
+            // them at send time. The full list is in ValidatorTest.
+            'label ends in -'  => ['ana@example-.test'],
+            'underscore'       => ['ana@foo_bar.com'],
+            'bare IPv4'        => ['ana@192.168.0.1'],
+            'local part of 65' => [str_repeat('a', 65) . '@example.com'],
             // Pins the fix: without the D modifier `$` also matched before a final "\n", so these
             // validated — a header-injection vector for any caller gating a header on this check.
             'trailing LF'      => ["victim@example.com\n"],

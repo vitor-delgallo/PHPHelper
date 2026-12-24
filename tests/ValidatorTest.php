@@ -240,14 +240,105 @@ final class ValidatorTest extends TestCase {
     }
 
     /**
-     * Regression (header injection): the delegate's pattern ended in a bare '$', which also
-     * matches before a trailing "\n", so "user@example.com\n" validated. Written into a
-     * To:/Reply-To: header, that newline starts a new header line. The guard lives in Validator,
-     * so it holds whatever the delegate's anchoring does.
+     * Regression (header injection): the pattern ended in a bare '$', which also matches before a
+     * trailing "\n", so "user@example.com\n" validated. Written into a To:/Reply-To: header, that
+     * newline starts a new header line.
      */
     #[DataProvider('providerMailWithControlOrWhitespace')]
     public function testValidateMailRejectsControlCharactersAndWhitespace(string $email): void {
         $this->assertFalse(Validator::validateMail($email));
+    }
+
+    /**
+     * An address of $length characters whose labels all fit in 63, so only the total can be wrong.
+     */
+    private static function mailOfLength(int $length): string {
+        $start = 'a@' . str_repeat(str_repeat('b', 63) . '.', 3);
+
+        return $start . str_repeat('c', $length - strlen($start) - strlen('.com')) . '.com';
+    }
+
+    public static function providerMailOfUnusualForm(): array {
+        return [
+            'plus tag'                 => ['ana+tag@example.com'],
+            'apostrophe'               => ["d'avila@example.com"],
+            'hyphens at the ends'      => ['-ana-@example.com'],
+            'digits-only label'        => ['ana@163.com'],
+            'digits-only labels'       => ['ana@1.2.example'],
+            'one-letter label'         => ['ana@x.com'],
+            'hyphens inside a label'   => ['ana@a-b--c.com'],
+            'long top-level domain'    => ['ana@example.photography'],
+            'punycode domain'          => ['ana@xn--cafs-dpa.com.br'],
+            'punycode top-level domain' => ['ana@xn--e1afmkfd.xn--p1ai'],
+            'longest top-level domain' => ['ana@example.xn--vermgensberatung-pwb'],
+            'IPv4 literal'             => ['ana@[192.168.0.1]'],
+            'IPv4 literal, each range' => ['ana@[255.249.199.99]'],
+            'IPv4 literal, zeros'      => ['ana@[10.0.0.0]'],
+            'local part of 64'         => [str_repeat('a', 64) . '@example.com'],
+            'label of 63'              => ['ana@' . str_repeat('b', 63) . '.com'],
+            'last label of 63'         => ['ana@example.' . str_repeat('b', 63)],
+            '254 in all'               => [self::mailOfLength(254)],
+        ];
+    }
+
+    /** What a real person may have, and the largest size of each part: never refused. */
+    #[DataProvider('providerMailOfUnusualForm')]
+    public function testValidateMailAcceptsUnusualButDeliverableForms(string $email): void {
+        $this->assertTrue(Validator::validateMail($email));
+    }
+
+    public static function providerMailRefusedAtTheSending(): array {
+        return [
+            'label ending in a hyphen'      => ['ana@example-.test'],
+            'subdomain ending in a hyphen'  => ['ana@sub-.example.com'],
+            'last label ending in a hyphen' => ['ana@example.com-'],
+            'label starting with a hyphen'  => ['ana@-example.com'],
+            'last label starting with a hyphen' => ['ana@example.-com'],
+            'label that is a hyphen'        => ['ana@-.com'],
+            'underscore inside a label'     => ['ana@foo_bar.com'],
+            'underscore starting a label'   => ['ana@_foo.com'],
+            'underscore ending a label'     => ['ana@foo_.com'],
+            'underscore in the last label'  => ['ana@example.c_m'],
+            'last label of digits'          => ['ana@example.123'],
+            'last label of one digit'       => ['ana@example.1'],
+            'last label starting with a digit' => ['ana@example.1com'],
+            'IPv4 without brackets'         => ['ana@192.168.0.1'],
+            'another sign in a label'       => ['ana@exa!mple.com'],
+            'empty label'                   => ['ana@example..com'],
+            'domain starting with a dot'    => ['ana@.example.com'],
+            'domain ending with a dot'      => ['ana@example.com.'],
+            'domain without a dot'          => ['ana@example'],
+            'label of 64'                   => ['ana@' . str_repeat('b', 64) . '.com'],
+            'last label of 64'              => ['ana@example.' . str_repeat('b', 64)],
+            'domain over 253'               => ['a@' . str_repeat(str_repeat('b', 63) . '.', 4) . 'com'],
+            'local part of 65'              => [str_repeat('a', 65) . '@example.com'],
+            'local part of 65, literal'     => [str_repeat('a', 65) . '@[192.168.0.1]'],
+            '255 in all'                    => [self::mailOfLength(255)],
+            'local part starting with a dot' => ['.ana@example.com'],
+            'local part ending with a dot'  => ['ana.@example.com'],
+            'two dots in a row'             => ['ana..b@example.com'],
+            'two at signs'                  => ['ana@b@example.com'],
+            'IPv4 literal out of range'     => ['ana@[256.1.1.1]'],
+            'IPv4 literal, leading zeros'   => ['ana@[192.168.001.001]'],
+        ];
+    }
+
+    /**
+     * Regression: a label ending in a hyphen, an underscore in the domain, a last label starting
+     * with a digit, a local part over 64, an address over 254 and an IPv4 literal with leading zeros
+     * used to validate. Except for those zeros, SMTP's rules do not allow them, and PHPMailer
+     * refuses to send to any, so a system stored the address and only found out at the sending.
+     */
+    #[DataProvider('providerMailRefusedAtTheSending')]
+    public function testValidateMailRejectsWhatPhpMailerRefusesToSendTo(string $email): void {
+        $this->assertFalse(Validator::validateMail($email));
+    }
+
+    /** An accented address needs SMTPUTF8, or its domain in punycode: it is not accepted as typed. */
+    public function testValidateMailDoesNotAcceptAccentedAddresses(): void {
+        $this->assertFalse(Validator::validateMail('ágata@example.com'));
+        $this->assertFalse(Validator::validateMail('ana@cafés.com.br'));
+        $this->assertFalse(Validator::validateMail('ana@example.рф'));
     }
 
     // ---------------------------------------------- emailDomainReceivesMail
@@ -1636,8 +1727,9 @@ final class ValidatorTest extends TestCase {
     /**
      * Without /u, PCRE builds \s and \d from the process LC_CTYPE: under a cp1252 locale "\xB2"
      * (the superscript ²) counted as a digit and "\xA0" as whitespace, so "\xB21234567890" and
-     * "52998224725\xA0" validated as CPFs and "\xA0\xA0" read as completely empty. The classes
-     * are spelled out as ASCII now, so the locale cannot change what a document is.
+     * "52998224725\xA0" validated as CPFs and "\xA0\xA0" read as completely empty; \w did the same
+     * to the accented letters of an e-mail address. The classes are spelled out as ASCII now, so
+     * the locale cannot change what a document or an address is.
      */
     public function testDocumentValidationDoesNotDependOnTheProcessLocale(): void {
         $previous = setlocale(LC_CTYPE, '0');
@@ -1650,6 +1742,7 @@ final class ValidatorTest extends TestCase {
             $this->assertFalse(Validator::validateCpf("\xB21234567890"), 'a superscript digit is not a digit');
             $this->assertFalse(Validator::validateCpf("52998224725\xA0"), 'a non-breaking space is not a mask separator');
             $this->assertFalse(Validator::validateCnpj("11222333000181\xA0"));
+            $this->assertFalse(Validator::validateMail("\xE1gata@example.com"), 'an accented letter is not one of an address');
             $this->assertFalse(Validator::isCompletelyEmpty("\xA0\xA0"));
             $this->assertFalse(Validator::isNegativeNumber("\xA0-5") === true && !str_starts_with("\xA0-5", "\xA0"), 'sanity');
             $this->assertTrue(Validator::validateCpf('529.982.247-25'));

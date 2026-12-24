@@ -846,32 +846,13 @@ class Mailer {
     }
 
     /**
-     * Validates an email address.
-     *
-     * The WHOLE string must be the address: the pattern is anchored with the D modifier, so a
-     * trailing "\n" fails. Without it `$` also matched just before a final newline, and
-     * "victim@example.com\n" validated — a header-injection vector for any caller that used this
-     * as the gate before writing the address into a header. (Validator::isEmail() delegates here.)
-     *
-     * Syntax only, and deliberately loose on host names: an underscore or a label ending in '-'
-     * is accepted, although PHPMailer's own validator will still refuse such an address at send
-     * time.
+     * Validates an email address: the same as Validator::validateMail(), where the rule lives.
      *
      * @param string|null $email The email address to validate
      * @return bool TRUE if the email is valid, FALSE otherwise
      */
     public static function validateMail(?string $email): bool {
-        if (empty($email)) return false;
-
-        $isValid = preg_match(
-            '/^(?:[\w\!\#\$\%\&\'\*\+\-\/\=\?\^\`\{\|\}\~]+\.)*[\w\!\#\$\%\&\'\*\+\-\/\=\?\^\`\{\|\}\~]+@(?:(?:(?:[a-zA-Z0-9_](?:[a-zA-Z0-9_\-](?!\.)){0,61}[a-zA-Z0-9_-]?\.)+[a-zA-Z0-9_](?:[a-zA-Z0-9_\-](?!$)){0,61}[a-zA-Z0-9_]?)|(?:\[(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\]))$/D',
-            $email
-        );
-
-        // Returns true if regex matched successfully
-        if ($isValid !== 0 && $isValid !== false) return true;
-
-        return false;
+        return Validator::validateMail($email);
     }
 
     /**
